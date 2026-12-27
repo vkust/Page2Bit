@@ -189,7 +189,7 @@ async def convert_endpoint(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     formats: str = Form("docx,pptx,xlsx,md"),
-    engine: str = Form("native"),
+    engine: str = Form("auto"),
     libreoffice: bool = Form(False),
     docx_mode: str = Form("flow"),
 ):
@@ -232,7 +232,7 @@ async def convert_endpoint(
 async def create_job(
     files: list[UploadFile] = File(...),
     formats: str = Form("docx,pptx,xlsx,md"),
-    engine: str = Form("native"),
+    engine: str = Form("auto"),
     libreoffice: bool = Form(False),
     docx_mode: str = Form("flow"),
 ) -> dict:

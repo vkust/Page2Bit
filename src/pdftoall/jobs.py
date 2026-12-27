@@ -101,7 +101,7 @@ class JobManager:
         self,
         uploads: list[tuple[str, bytes]],
         formats: tuple[str, ...],
-        engine: str = "native",
+        engine: str = "auto",
         libreoffice: bool = False,
         docx_mode: str = "layout",
     ) -> dict[str, Any]:

@@ -1,13 +1,9 @@
 """Engine registry and adapters.
 
-The native engine is always available and MIT-clean. The neural engines
-(docling, marker, MinerU) and the LibreOffice bridge are optional: each adapter
-reports `available()` and raises a clear EngineError with an install hint
-otherwise. Nothing here downloads models at import time.
-
-Both neural adapters are split into a thin optional-dependency wrapper and a
-pure model-building step so the conversion rules stay unit-testable in CI
-without installing multi-GB frameworks.
+UniDoc (Rust, MIT) is the only product parser/OCR engine. `native` is retained
+as an explicit diagnostic/test parser only: it is never selected by `auto` or
+offered in the desktop UI. Third-party docling/marker adapters were removed.
+Nothing here downloads models at import time.
 """
 
 from __future__ import annotations
@@ -67,64 +63,51 @@ def _module(name: str) -> bool:
     return importlib.util.find_spec(name) is not None
 
 
+REMOVED_ENGINES = frozenset({"docling", "marker"})
+
+
 def available_engines() -> dict[str, bool]:
     return {
         "native": True,
-        "docling": _module("docling"),
-        "marker": _module("marker"),
         "unidoc": _unidoc_bin() is not None,
     }
 
 
 def get_engine(name: str) -> EngineInfo:
+    if name in REMOVED_ENGINES:
+        raise EngineError(f"engine '{name}' was removed; PdfToAll uses UniDoc (unidoc)")
     if name not in ENGINES:
         raise EngineError(f"unknown engine '{name}'; known: {', '.join(ENGINES)}, auto")
     return ENGINES[name]
 
 
 def select_auto_ocr_engine(available: dict[str, bool]) -> str | None:
-    """Pick the first installed OCR engine for `auto` scans/images: marker, unidoc, docling."""
-    for candidate in ("marker", "unidoc", "docling"):
-        if available.get(candidate):
-            return candidate
-    return None
+    """Return UniDoc when installed; `auto` has no other OCR engine."""
+    return "unidoc" if available.get("unidoc") else None
 
 
 def resolve_engine(name: str, src: str) -> str:
-    """Resolve `auto` via detect().
+    """Resolve an engine name.
 
-    Simple digital PDFs go to `unidoc` when its package/binary is installed, else
-    `native`. Dominant merged forms stay `native` regardless of engines. Multi-column
-    digital layouts prefer docling, then marker, then unidoc, then native. Scans prefer
-    marker, then unidoc, then docling; never silently fall back to an empty native
-    result for a scan when no OCR engine is installed. Only availability is checked:
-    `auto` never downloads or installs engines/models.
+    `auto` always selects UniDoc (digital PDFs, multi-column documents, scans
+    and images). Missing UniDoc is an explicit error: the desktop app downloads
+    it automatically, and tests/dev can point `UNIDOC_ENGINE_BIN` at a binary.
+    `docling`/`marker` were removed. `native` stays available only when named
+    explicitly for diagnostics/tests.
     """
+    if name in REMOVED_ENGINES:
+        raise EngineError(f"engine '{name}' was removed; PdfToAll uses UniDoc (unidoc)")
     if name != "auto":
         return name
     from .convert import detect  # local import: convert imports this module
 
-    info = detect(src)
-    scanned = bool(info.get("scanned"))
-    multi_column = bool(info.get("multi_column"))
-    if scanned:
-        available = available_engines()
-        candidate = select_auto_ocr_engine(available)
-        if candidate:
-            return candidate
-        raise EngineError(
-            "scanned PDF or image detected, but no OCR engine is installed; "
-            "install pdftoall[docling] or pdftoall[marker], or install the UniDoc engine package"
-        )
-    if bool(info.get("dominant_merged_table")):
-        return "native"
-    available = available_engines()
-    if not multi_column:
-        return "unidoc" if available.get("unidoc") else "native"
-    for candidate in ("docling", "marker", "unidoc"):
-        if available.get(candidate):
-            return candidate
-    return "native"
+    detect(src)
+    if available_engines().get("unidoc"):
+        return "unidoc"
+    raise EngineError(
+        "UniDoc engine is not installed; it is downloaded automatically when the "
+        "desktop app starts, or set UNIDOC_ENGINE_BIN to the unidoc-engine binary"
+    )
 
 
 # ---------------------------------------------------------------- native
@@ -1025,7 +1008,8 @@ def _parse_unidoc(path: str) -> Document:
     binary = _unidoc_bin()
     if not binary:
         raise EngineError(
-            "unidoc engine binary not found: set UNIDOC_ENGINE_BIN or add unidoc-engine to PATH"
+            "unidoc engine binary not found: it is downloaded automatically when the "
+            "desktop app starts; set UNIDOC_ENGINE_BIN to override"
         )
     timeout = _unidoc_timeout()
     cmd = [binary, "parse", path, "--json"]
@@ -1079,28 +1063,12 @@ ENGINES: dict[str, EngineInfo] = {
         notes="Zero model downloads, ~50 ms/page, best for born-digital PDFs with simple layout.",
         parse=_parse_native,
     ),
-    "docling": EngineInfo(
-        name="docling",
-        label="docling (IBM)",
-        license="MIT",
-        kind="neural",
-        notes="Layout, reading order, table structure, formulas, OCR. ~0.5 GB models, needs ~2-4 GB RAM.",
-        parse=_parse_docling,
-    ),
-    "marker": EngineInfo(
-        name="marker",
-        label="marker (Datalab)",
-        license="Apache-2.0 code / OpenRAIL-M weights",
-        kind="neural",
-        notes="Highest accuracy, CPU or GPU. ~1.5 GB models, needs ~4 GB RAM.",
-        parse=_parse_marker,
-    ),
     "unidoc": EngineInfo(
         name="unidoc",
-        label="UniDoc (Rust, experimental)",
+        label="UniDoc (Rust)",
         license="MIT",
         kind="hybrid",
-        notes="Experimental in-repo Rust engine: digital PDFs, scans and images with compact ONNX OCR; no engine pack required.",
+        notes="Product engine: digital PDFs, scans and images with compact ONNX OCR; installed/updated automatically by the desktop app.",
         parse=_parse_unidoc,
     ),
 }

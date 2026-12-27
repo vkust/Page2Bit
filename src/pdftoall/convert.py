@@ -16,10 +16,8 @@ from pathlib import Path
 
 from .engines import (
     EngineError,
-    available_engines,
     get_engine,
     resolve_engine,
-    select_auto_ocr_engine,
     soffice_path,
     unoconvert_path,
 )
@@ -114,15 +112,10 @@ def parse(src: str, engine: str = "native") -> Document:
     if not os.path.isfile(src):
         raise FileNotFoundError(src)
     if is_image_file(src):
-        if engine == "auto":
-            available = available_engines()
-            selected = select_auto_ocr_engine(available)
+        if engine in ("auto", "docling", "marker"):
+            selected = resolve_engine(engine, src)
             if not selected:
-                raise EngineError(
-                    "image OCR needs an OCR engine, but no OCR engine is installed; "
-                    "install the OCR engine pack or the UniDoc engine package "
-                    "(or choose native to embed the image as a picture)"
-                )
+                raise EngineError("UniDoc engine is not installed; it is downloaded automatically on application start")
             engine = selected
         if engine == "unidoc":
             # The Rust engine decodes images itself (EXIF, multi-frame, A4 layout);
@@ -499,7 +492,7 @@ def detect(path: str) -> dict:
             "columns": 1,
             "multi_column": False,
             "dominant_merged_table": False,
-            "recommended_engine": "marker",
+            "recommended_engine": "unidoc",
         }
     doc = parse(path, engine="native")
     dominant_merged_table = (not doc.scanned) and _has_dominant_merged_table(doc)
@@ -507,7 +500,7 @@ def detect(path: str) -> dict:
     if dominant_merged_table:
         columns = 1
     multi_column = columns >= 2
-    recommended = "marker" if doc.scanned else ("docling" if multi_column else "native")
+    recommended = "unidoc"
     return {
         "pages": doc.page_count,
         "chars": doc.char_count,
