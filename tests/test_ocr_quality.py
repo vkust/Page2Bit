@@ -31,23 +31,6 @@ def _load_benchmark_module(name: str):
     return module
 
 
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        (None, ["ru", "en"]),
-        ("", ["ru", "en"]),
-        ("  fr , en ,fr,, ", ["fr", "en"]),
-        ("en", ["en"]),
-    ],
-)
-def test_ocr_languages_parsing(monkeypatch, value, expected):
-    if value is None:
-        monkeypatch.delenv("PDFTOALL_OCR_LANG", raising=False)
-    else:
-        monkeypatch.setenv("PDFTOALL_OCR_LANG", value)
-    assert engines.ocr_languages() == expected
-
-
 def test_ocr_metrics_penalize_confusable_scripts_and_drops():
     runner = _load_benchmark_module("run_benchmark")
     exact = (
@@ -159,11 +142,25 @@ def _build_ocr_scan(path: Path) -> tuple[str, str]:
     return "\n".join(lines), png.as_posix()
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("marker") is None,
-    reason="marker extra is not installed in this environment",
-)
-def test_marker_reads_synthetic_scan_text(tmp_path):
+def _unidoc_ready() -> bool:
+    if not engines._unidoc_bin():
+        return False
+    candidates = []
+    if os.environ.get("UNIDOC_MODELS_DIR"):
+        candidates.append(Path(os.environ["UNIDOC_MODELS_DIR"]))
+    root = Path(__file__).resolve().parents[1]
+    candidates.append(root / "models")
+    try:
+        from pdftoall.unidoc_pack import unidoc_pack_dir
+
+        candidates.append(unidoc_pack_dir() / "models")
+    except Exception:
+        pass
+    return any((candidate / "manifest.json").is_file() for candidate in candidates)
+
+
+@pytest.mark.skipif(not _unidoc_ready(), reason="UniDoc binary/models are not installed")
+def test_unidoc_reads_synthetic_scan_text(tmp_path):
     if os.environ.get("PDFTOALL_OCR_QUALITY_SKIP_SLOW"):
         pytest.skip("slow OCR quality check disabled by env")
 
@@ -172,7 +169,7 @@ def test_marker_reads_synthetic_scan_text(tmp_path):
     runner = _load_benchmark_module("run_benchmark")
     pdf = tmp_path / "scan.pdf"
     expected, _ = _build_ocr_scan(pdf)
-    doc = parse(str(pdf), engine="marker")
+    doc = parse(str(pdf), engine="unidoc")
     text = "\n".join(page.text for page in doc.pages)
     metrics = runner.text_metrics(expected, text)
     assert doc.page_count == 1

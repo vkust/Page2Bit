@@ -19,7 +19,7 @@ def _doc(blocks: list[Block]) -> Document:
     return Document(pages=[Page(number=1, width=720.0, height=420.0, blocks=blocks)])
 
 
-def test_dominant_merged_table_routes_auto_to_native(merged_form_pdf, monkeypatch):
+def test_dominant_merged_table_keeps_auto_on_unidoc(merged_form_pdf, monkeypatch):
     import importlib
 
     from pdftoall import engines
@@ -27,25 +27,24 @@ def test_dominant_merged_table_routes_auto_to_native(merged_form_pdf, monkeypatc
 
     convert_mod = importlib.import_module("pdftoall.convert")
     info = detect(merged_form_pdf)
-    assert info["recommended_engine"] == "native"
+    assert info["recommended_engine"] == "unidoc"
     assert info["scanned"] is False
     assert info["dominant_merged_table"] is True
-    # Even if occupancy projection mistakes form columns for two text columns,
-    # a page-dominating merged grid is better preserved by the native engine.
+    # Occupancy projection may still report columns diagnostically, but
+    # `auto` always goes through UniDoc now that native is diagnostic-only.
     monkeypatch.setattr(convert_mod, "_detect_column_count", lambda path, doc: 2)
     info = detect(merged_form_pdf)
     assert info["columns"] == 1
     assert info["multi_column"] is False
     assert info["dominant_merged_table"] is True
-    assert info["recommended_engine"] == "native"
-    # Forms keep routing to native even when UniDoc (and the neural engines) are available.
+    assert info["recommended_engine"] == "unidoc"
     monkeypatch.setattr(engines, "_unidoc_bin", lambda: "unidoc-engine.exe")
     monkeypatch.setattr(
         engines,
         "available_engines",
-        lambda: {"native": True, "docling": True, "marker": True, "unidoc": True},
+        lambda: {"native": True, "unidoc": True},
     )
-    assert resolve_engine("auto", merged_form_pdf) == "native"
+    assert resolve_engine("auto", merged_form_pdf) == "unidoc"
 
 
 def test_merged_form_ingest_keeps_form_text_and_table_metadata(merged_form_pdf):

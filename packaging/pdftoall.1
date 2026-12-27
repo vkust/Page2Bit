@@ -3,7 +3,7 @@
 pdftoall \- convert PDF into DOCX, XLSX and PPTX locally
 .SH SYNOPSIS
 .B pdftoall convert
-[\-o DIR] [\-f docx,pptx,xlsx] [\-e native|docling|marker|auto] [\-\-libreoffice] [\-\-progress] FILE...
+[\-o DIR] [\-f docx,pptx,xlsx,md] [\-e auto|unidoc|native] [\-\-libreoffice] [\-\-progress] FILE...
 .br
 .B pdftoall info
 FILE
@@ -23,10 +23,10 @@ formats. No network access is used and no document leaves the machine.
 Where to write the results (default: next to each input file).
 .TP
 .B \-f, \-\-formats LIST
-Comma separated targets: docx, pptx, xlsx (default: all three).
+Comma separated targets: docx, pptx, xlsx, md (default: all).
 .TP
 .B \-e, \-\-engine NAME
-Parsing engine: native (default), docling, marker, auto.
+Parsing engine: auto (default, selects UniDoc), unidoc, or native for diagnostics only.
 .TP
 .B \-\-libreoffice
 Use the experimental LibreOffice PDF-import path (layout fidelity, poor editability).

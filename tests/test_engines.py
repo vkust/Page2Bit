@@ -62,9 +62,9 @@ def test_resolve_engine_auto_requires_unidoc(monkeypatch):
 @pytest.mark.parametrize("name", ["docling", "marker"])
 def test_removed_engines_rejected(name, monkeypatch):
     _mock_available(monkeypatch)
-    with pytest.raises(EngineError, match="removed|удал"):
+    with pytest.raises(EngineError, match=r"removed|удал"):
         resolve_engine(name, "input.pdf")
-    with pytest.raises(EngineError, match="removed|удал"):
+    with pytest.raises(EngineError, match=r"removed|удал"):
         get_engine(name)
 
 

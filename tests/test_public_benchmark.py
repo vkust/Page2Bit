@@ -264,7 +264,7 @@ def test_public_benchmark_applies_per_document_ocr_lang(sample_pdf, tmp_path, mo
 def test_public_benchmark_runner_reports_engine_and_auto(sample_pdf, tmp_path, monkeypatch):
     from pdftoall import engines
 
-    monkeypatch.setattr(engines, "_unidoc_bin", lambda: None)
+    monkeypatch.setattr(engines, "_unidoc_bin", lambda: "unidoc-engine.exe")
     runner = _load_benchmark_module("run_public_benchmark")
     corpus = tmp_path / "corpus"
     corpus.mkdir()
@@ -280,7 +280,7 @@ def test_public_benchmark_runner_reports_engine_and_auto(sample_pdf, tmp_path, m
                         "url": "https://example.invalid/sample.pdf",
                         "bytes": 1,
                         "kind": ["digital"],
-                        "expected_engine": "native",
+                        "expected_engine": "unidoc",
                         "source": "test fixture",
                         "license": "test",
                     }

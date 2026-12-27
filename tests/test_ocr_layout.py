@@ -341,39 +341,3 @@ def test_flow_renders_inline_styled_runs(tmp_path):
     assert not p.runs[-1].bold and not p.runs[-1].italic
 
 
-def test_processed_scan_pdf_keeps_pages_and_cleans_blue_stamp(tmp_path):
-    """Blue-channel preprocessing turns a blue stamp bright and keeps text dark."""
-    from PIL import Image, ImageDraw
-
-    from pdftoall.engines import _prepare_scan_pdf
-
-    images = []
-    for _ in range(2):
-        image = Image.new("RGB", (300, 420), "white")
-        draw = ImageDraw.Draw(image)
-        draw.text((20, 30), "Black text", fill=(0, 0, 0))
-        draw.ellipse((150, 20, 280, 140), outline=(20, 40, 220), width=8)
-        images.append(image)
-    pdf = tmp_path / "scan.pdf"
-    images[0].save(pdf, "PDF", save_all=True, append_images=images[1:], resolution=72.0)
-
-    input_path, temp_path = _prepare_scan_pdf(str(pdf))
-    try:
-        assert temp_path is not None
-        assert input_path == temp_path
-        # pypdfium2 sanity: preprocessed PDF has the same page count.
-        import pypdfium2 as pdfium
-
-        with pdfium.PdfDocument(input_path) as processed:
-            assert len(processed) == 2
-            rendered = processed[0].render(scale=2).to_pil().convert("L")
-            # The stamp at the right side becomes bright after blue-channel cleaning.
-            stamp_area = rendered.crop((320, 50, 560, 260))
-            assert stamp_area.getextrema()[0] > 80
-            mean = sum(stamp_area.getdata()) / (stamp_area.width * stamp_area.height)
-            assert mean > 200
-    finally:
-        if temp_path:
-            import os
-
-            os.unlink(temp_path)

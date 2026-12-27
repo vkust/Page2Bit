@@ -28,7 +28,7 @@ def test_parse_model(sample_pdf):
 def test_detect_recommends_native(sample_pdf):
     info = detect(sample_pdf)
     assert info["scanned"] is False
-    assert info["recommended_engine"] == "native"
+    assert info["recommended_engine"] == "unidoc"
     assert info["tables"] >= 2
 
 
