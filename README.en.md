@@ -15,15 +15,15 @@ server product: your document still travels.
 **Single engine (27.12.2026):** product parsing/OCR now uses only our Rust **UniDoc** engine
 (`unidoc-engine`, `pdftoall-document/1` JSON). Third-party `docling`/`marker` and the engine pack were
 removed; `auto` always selects UniDoc. The desktop app checks and downloads the UniDoc package (~41 MB,
-pinned SHA-256) on first launch into `%LOCALAPPDATA%\PdfToAll\unidoc`; the UI keeps only files,
+pinned SHA-256; currently UniDoc 0.2.3) on first launch into `%LOCALAPPDATA%\PdfToAll\unidoc`; the UI keeps only files,
 formats, DOCX mode and preview (bootstrap shows only during download/error). Python (`python`/`pdftoall-api`)
 is the local API, jobs and DOCX/XLSX/PPTX/MD renderers; Rust UniDoc only parses PDFs/scans/images into JSON.
-The current branch also fixes vector background blobs and exact formula blocks (`aerodynamics04.pdf`),
+The 27.12.2026 work also fixes vector background blobs and exact formula blocks (`aerodynamics04.pdf`),
 page-orientation/table-skew OCR (`plan.pdf`) and large multi-column routing (`Mir_Arktici_V-2.pdf`).
 Design/plan: `docs/superpowers/specs/2026-12-27-single-engine-quality-design.md`,
 `docs/superpowers/plans/2026-12-27-*.md`.
 
-**Status:** v0.1.36 — DOCX defaults to layout-faithful output driven by PDF coordinates, while the editable
+**Status:** v0.1.37 — product parsing/OCR uses only UniDoc with automatic installation of the pinned UniDoc 0.2.3 (see the block above); DOCX defaults to layout-faithful output driven by PDF coordinates, while the editable
 flow mode (`--docx-mode flow`) anchors lines to the source baseline and leading. Version 0.1.36 uses real
 PDF word x-positions in flow DOCX: uneven justification gaps, compressed spaces and nested indents are
 reproduced per word, superscript/subscript shifts are preserved, blocks with variable line pitch are split
@@ -62,7 +62,8 @@ automatically picks a free port 8766–8799 and the UI follows it. Packages incl
 `LICENSE`; the version comes from one source (`packaging/version.py`).
 
 ```bash
-# text-based PDF or image, no models, ~50 ms/page
+# for the CLI without the desktop app, install UniDoc first
+# (the desktop app downloads it automatically on first launch)
 pip install -e .[dev]
 pdftoall convert report.pdf -o out/            # -> report.docx, report.pptx, report.xlsx, report.md
 pdftoall convert report.pdf -f md -o out/      # Markdown only (report.md)
@@ -82,18 +83,18 @@ self-contained, no Python required.
 
 ```bash
 # Debian / Ubuntu
-sudo dpkg -i pdftoall_0.1.36_amd64.deb
+sudo dpkg -i pdftoall_0.1.37_amd64.deb
 
 # Fedora / RHEL / openSUSE
-sudo rpm -i pdftoall-0.1.36-1.x86_64.rpm
+sudo rpm -i pdftoall-0.1.37-1.x86_64.rpm
 
 # any Linux without a package manager
-tar -xzf pdftoall-0.1.36-linux-x86_64.tar.gz && ./pdftoall/pdftoall --version
+tar -xzf pdftoall-0.1.37-linux-x86_64.tar.gz && ./pdftoall/pdftoall --version
 ```
 
-Windows: unzip `pdftoall-0.1.36-windows-x64.zip` and run `pdftoall.exe` — no installation step (includes
-`pdftoall.exe serve` for the local API and `THIRD_PARTY_LICENSES.txt`). Desktop shell: `PdfToAll_0.1.36_x64-setup.exe`
-(NSIS) and `PdfToAll_0.1.36_x64_en-US.msi` are self-contained — the API sidecar (`pdftoall-api.exe`) is bundled and
+Windows: unzip `pdftoall-0.1.37-windows-x64.zip` and run `pdftoall.exe` — no installation step (includes
+`pdftoall.exe serve` for the local API and `THIRD_PARTY_LICENSES.txt`). Desktop shell: `PdfToAll_0.1.37_x64-setup.exe`
+(NSIS) and `PdfToAll_0.1.37_x64_en-US.msi` are self-contained — the API sidecar (`pdftoall-api.exe`) is bundled and
 started by the app when port 8765 is free; an external API (`pdftoall serve --port 8765` or
 `uvicorn pdftoall.api:app --port 8765`) is also supported.
 Builds are not code-signed yet: expect a SmartScreen prompt and an rpm GPG warning.

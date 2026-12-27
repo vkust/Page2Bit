@@ -56,12 +56,28 @@ PdfToAll. Читай целиком перед первой правкой: зд
   regression `skewed_grid_keeps_four_columns_in_build_table` падал до фикса, проходит после; merged-cell тест
   сохранён. `plan.pdf` стр. 4–6: 4 колонки, шапки и пункты 1–18 в правильных колонках; остатки — мелкие OCR-
   артефакты `|`/`[` у границ ячеек и латинская `D` в «Директор».
+- `5e80fff` — закрытие отложенных замечаний обзора: `choose_line_candidate` больше не принимает уверенный
+  мусор без правдоподобного кандидата; `is_math_font_name` требует `Cambria Math`/`Symbol`/`Math`, а не
+  любой `Cambria`; номер уравнения `(4.x)` прикрепляется к формуле на широком зазоре; окно поиска правил
+  высокой наклонной таблицы учитывает общий наклон (регрессия `tall_skewed_table_keeps_top_row_columns`);
+  fill-only не-прямоугольные фигуры выводятся `GraphicKind::Polygon` (even-odd заливка в `background.rs`,
+  полигон из `subpath_polygon` в `graphics.rs`), а stroke-сегменты больше не несут fill_color.
+- **UniDoc v0.2.3 опубликован** (ветка `fix/quality-plan-2026-12-27` смержена в `main`, коммит `4c7be10`,
+  docs `5949b1a`): release workflow run `52128353068` success, CI main `52128348671` success; asset
+  `unidoc-engine-0.2.3-windows-x64.zip` — **43 479 793 Б**, SHA-256
+  `002635ec073becf294a531a9f760e78a3f2fb003bc421e5801105220853e0230`; SHA закреплён в
+  `src/pdftoall/unidoc_pack.py` (коммит `8c114c2`) и тестах, `UNIDOC_PACK_VERSION = "0.2.3"`.
+- `903f12a` — `unidoc_status` отдаёт конкретную причину при отсутствующем/невалидном pinned SHA
+  (`SHA-256 is not pinned` / `invalid UniDoc pack SHA-256`), UI переводит её (`humanizeUnidocPackError`);
+  дефолты `benchmarks/run_benchmark.py` и `run_public_benchmark.py` обновлены на `native,unidoc`
+  (`--check-engines unidoc`).
 - Проверка: внешний `CARGO_TARGET_DIR=%TEMP%\opencode\unidoc-target` (встроенный `target/` в Yandex.Disk
   ловит sync-конфликты и раздут до ~15 ГБ!), `cargo test --workspace --locked` с установленными моделями —
-  exit 0, `cargo fmt --check`, `cargo clippy --workspace --locked -- -D warnings` чистые.
-  `benchmarks/quality_cases.py` на `aerodynamics04.pdf`, `plan.pdf`, `Mir_Arktici_V-2.pdf` — все OK;
-  Mir: `auto` → `unidoc`, 370 стр., >650k символов, >100 таблиц; выборка первых 6 стр. через Word-COM аудит —
-  0 missing/extra слов (визуально близко, отличается вертикальный шаг).
+  **286 passed**, `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`
+  чистые; `benchmarks/quality_cases.py` на `aerodynamics04.pdf`, `plan.pdf`, `Mir_Arktici_V-2.pdf` — все OK
+  (`aerodynamics: OK`, `plan: OK`, `mir: OK`); Mir: `auto` → `unidoc`, 370 стр., >650k символов, >100 таблиц;
+  выборка первых 6 стр. через Word-COM аудит — 0 missing/extra слов (визуально близко, отличается вертикальный шаг);
+  opt-in real-file тесты (`PDFTOALL_QUALITY_REAL=1 pytest tests/test_quality_cases.py`) — **6 passed** (73.85 с).
 - Регрессия: UniDoc flow для arctic — 76 стр., 3 таблицы; `document_1` — 2 стр., 2 таблицы; `Protokol_BD` —
   6 стр., 5 таблиц (UniDoc OCR ~39 с, 7627 символов; ранее был плохой результат — стало лучше, но скорость/качество
   ещё не идеальны); `quarterly-review` — 3 стр., 2 таблицы. `benchmarks/docx_audit.py`/`quality_cases.py`
@@ -69,16 +85,25 @@ PdfToAll. Читай целиком перед первой правкой: зд
 - Тесты PdfToAll: **235 passed, 5 skipped** (`pdf` full; 3 новых opt-in real-file качества пропущены без
   `PDFTOALL_QUALITY_REAL=1`, 2 старых skip; в окружении без установленного UniDoc —
   **233 passed, 7 skipped**, тесты API/CLI для native-путей явно передают `engine=native`), `ruff check src tests packaging benchmarks` чистый,
-  `node --check` всех web-файлов чистый, `version.py --check` → 0.1.36. Новые: `tests/test_ui_single_engine.py`,
+  `node --check` всех web-файлов чистый, `version.py --check` → 0.1.37. Новые: `tests/test_ui_single_engine.py`,
   `tests/test_quality_cases.py`, `benchmarks/quality_cases.py`. Opt-in real quality tests с
   `PDFTOALL_QUALITY_REAL=1` — **6 passed**.
+- **Live-проверка автоустановки из UI (27.12.2026):** чистый `PDFTOALL_UNIDOC_DIR` (в `%TEMP%`), без
+  `UNIDOC_*` env, dev backend `python -m pdftoall serve --port 8877` + статика `desktop/web` на 8878 +
+  Edge headless по CDP с чистым профилем: `/unidoc-pack` → `installed=false, install_available=true,
+  expected_version=0.2.3`; UI показал bootstrap, реально скачал GitHub-ассет 0.2.3 и установил за ~9 с
+  (20:27:56→20:28:07), показал тост «Движок распознавания UniDoc v0.2.3 готов», bootstrap скрылся;
+  `/health` `unidoc: false→true`; загрузка `samples/quarterly-review.pdf` через UI дала вкладки DOCX/XLSX/MD
+  без ошибок (лог `%TEMP%\opencode\live-unidoc-ui.log`, скрипт `%TEMP%\opencode\live_unidoc_ui_test.py`).
+  Не проверено: свежая установка нового NSIS 0.1.37 на чистую Windows; старое установленное приложение
+  0.1.36 остаётся с pinned 0.2.2 до переустановки.
 
-**Что осталось/известные остатки:** live-проверка автоустановки UniDoc из UI на чистой Windows (статический
-тест + API-тесты есть); `aerodynamics04` flow — 11 стр. вместо 10 и неидеальный линейный поток вокруг формул
-(формулы как image-блоки не редактируются); `plan.pdf` — мелкие OCR-артефакты в ячейках; `Protokol_BD` UniDoc
-OCR ещё медленный; docling/marker упоминания остались в исторических бенчмарк-данных/старых отчётах; подпись
-сборок/macOS/arm64 не сделаны. Документация README/README.en/desktop/README обновлена под единый движок и
-автоустановку.
+**Что осталось/известные остатки:** `aerodynamics04` flow — 11 стр. вместо 10 и неидеальный линейный поток
+вокруг формул (формулы как image-блоки не редактируются); `plan.pdf` — мелкие OCR-артефакты `|`/`[` и
+латинская `D`/`i` в ячейках (`Дiректор`); `Protokol_BD` UniDoc OCR ещё медленный; docling/marker упоминания
+остались в исторических бенчмарк-данных/старых отчётах; подпись сборок/macOS/arm64 не сделаны; live-проверка
+нового установщика на чистой Windows — не выполнялась. Документация README/README.en/desktop/README обновлена
+под единый движок и автоустановку.
 
 Обновлено 25.12.2026 (v0.1.36, engine pack 1.0.13): релиз опубликован — PdfToAll **0.1.36**
 (тег `v0.1.36`: `.deb` 63 705 614 Б, `.rpm` 63 803 469 Б, `.tar.gz` 62 504 706 Б, windows zip
