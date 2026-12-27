@@ -17,14 +17,6 @@ const MIME = {
   md: 'text/markdown;charset=utf-8',
   zip: 'application/zip',
 };
-const ENGINE_HINTS = {
-  native: 'native работает без OCR: цифровой текст — редактируемые абзацы и таблицы; скан/изображение вставляется картинкой.',
-  auto: 'auto запускает detect(): простой цифровой PDF → UniDoc (если установлен) или native; формы с большой объединённой таблицей → native; многоколоночные PDF → docling → marker → UniDoc → native; скан/изображение → marker → UniDoc → docling (auto ничего не скачивает; нужен установленный engine pack или UniDoc-пакет).',
-  docling: 'docling нужен для колонок, сложных таблиц и OCR; входит в engine pack.',
-  marker: 'marker — максимальная точность на сканах; входит в engine pack.',
-  unidoc: 'UniDoc (Rust) — экспериментальный локальный движок: цифровые PDF, сканы и изображения. Устанавливается кнопкой в панели (~41 МБ) или задаётся UNIDOC_ENGINE_BIN / PATH.',
-};
-
 const state = {
   items: [],
   selectedId: null,
@@ -39,12 +31,11 @@ const state = {
   healthTimer: null,
   healthChecking: false,
   apiOnline: false,
-  engines: { native: true },
-  enginePack: null,
-  enginePackInstalling: false,
-  unidocPack: null,
-  unidocPackLoaded: false,
-  unidocPackBusy: null,
+  engines: { native: true, unidoc: false },
+  unidocReady: false,
+  unidocAutoInstalling: false,
+  unidocAutoAttempted: false,
+  unidocBootstrapError: null,
   dragDepth: 0,
   idSeq: 0,
   bootedAt: Date.now(),
@@ -62,13 +53,11 @@ state.apiCustom = stored.apiCustom === true
   || (stored.apiCustom === undefined && Boolean(storedApiUrl) && storedApiUrl !== 'http://127.0.0.1:8765');
 state.autoApiUrl = 'http://127.0.0.1:8765';
 apiInput.value = state.apiCustom && storedApiUrl ? storedApiUrl : state.autoApiUrl;
-$('engine-select').value = stored.engine || 'auto';
 $('docx-mode-select').value = stored.docxMode === 'layout' ? 'layout' : 'flow';
 for (const fmt of FORMATS) {
   const box = $(`fmt-${fmt}`);
   if (box && typeof stored.formats?.[fmt] === 'boolean') box.checked = stored.formats[fmt];
 }
-updateEngineHint();
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -88,7 +77,6 @@ function saveSettings() {
   const settings = {
     apiUrl: value,
     apiCustom: custom,
-    engine: $('engine-select').value,
     docxMode: $('docx-mode-select').value,
     formats,
   };
@@ -119,330 +107,85 @@ function selectedFormats() {
   return FORMATS.filter((fmt) => $(`fmt-${fmt}`).checked);
 }
 
-function updateEngineHint() {
-  const engine = $('engine-select').value;
-  let hint = ENGINE_HINTS[engine] || '';
-  if ((engine === 'docling' || engine === 'marker') && !state.engines?.[engine]) {
-    hint += ' Сейчас движок недоступен — установите engine pack.';
-  } else if (engine === 'auto' && !state.engines?.docling && !state.engines?.marker) {
-    hint += ' Сейчас доступен только native: сканы и изображения не распознаются — установите движки OCR или выберите native (вставит картинкой).';
-  } else if (engine === 'unidoc' && !state.engines?.unidoc) {
-    hint += ' Движок недоступен — установите UniDoc-пакет кнопкой в панели или задайте UNIDOC_ENGINE_BIN.';
-  }
-  $('engine-hint').textContent = hint;
-}
-
-function updateEngineAvailability(engines) {
-  state.engines = { native: true, ...(engines || {}) };
-  const select = $('engine-select');
-  for (const option of select.options) {
-    if (option.value === 'native' || option.value === 'auto') {
-      option.disabled = false;
-    } else {
-      option.disabled = !state.engines[option.value];
-    }
-  }
-  if (!['native', 'auto'].includes(select.value) && !state.engines[select.value]) {
-    select.value = 'auto';
-    saveSettings();
-  }
-  updateEngineHint();
-}
-
-function updateEnginePackStatus(status) {
-  state.enginePack = status;
-  const statusEl = $('engine-pack-status');
-  const button = $('engine-pack-install');
-  if (!status) {
-    statusEl.textContent = 'Проверяем пакет движков…';
-    button.hidden = true;
+function showUnidocBootstrap(message, { error = false, retry = false } = {}) {
+  const block = $('unidoc-bootstrap');
+  const statusEl = $('unidoc-bootstrap-status');
+  const retryBtn = $('unidoc-bootstrap-retry');
+  if (!block || !statusEl || !retryBtn) return;
+  if (!message) {
+    block.hidden = true;
     return;
   }
-  if (status.installed) {
-    const outdated = status.version && status.expected_version && status.version !== status.expected_version;
-    if (outdated) {
-      statusEl.textContent = `Установлены движки OCR v${status.version}, доступна версия ${status.expected_version}.`;
-      button.textContent = `Обновить движки OCR до v${status.expected_version}`;
-    } else {
-      statusEl.textContent = `Установлены движки OCR (engine pack v${status.version || status.expected_version}).`;
-      button.textContent = 'Удалить движки OCR (освободить ~2 ГБ)';
-    }
-    button.hidden = false;
-    button.disabled = state.enginePackInstalling;
-  } else {
-    statusEl.textContent = 'Сейчас доступен только native (без OCR). Сканы и изображения будут вставлены картинками; для редактируемого текста установите движки OCR.';
-    button.hidden = false;
-    button.disabled = state.enginePackInstalling;
-    button.textContent = 'Установить движки OCR (docling + marker)';
-  }
+  block.hidden = false;
+  statusEl.textContent = message;
+  statusEl.classList.toggle('error', error);
+  retryBtn.hidden = !retry;
+  retryBtn.disabled = state.unidocAutoInstalling;
 }
-
-async function initEnginePack() {
-  const statusEl = $('engine-pack-status');
-  const tauri = window.__TAURI__;
-  if (!tauri?.core?.invoke) {
-    statusEl.textContent = 'Пакет OCR-движков устанавливается в десктоп-приложении.';
-    return;
-  }
-  try {
-    if (tauri.event?.listen) {
-      await tauri.event.listen('engine-pack-progress', (event) => {
-        const payload = event.payload || {};
-        if (payload.stage === 'download') {
-          const mb = payload.bytes ? (payload.bytes / 1024 / 1024).toFixed(1) : '0';
-          statusEl.textContent = `Скачиваем движки OCR… ${mb} МБ`;
-        } else if (payload.stage === 'extract') {
-          statusEl.textContent = 'Распаковываем движки OCR…';
-        } else if (payload.stage === 'install') {
-          statusEl.textContent = 'Устанавливаем движки OCR…';
-        } else if (payload.stage === 'restart') {
-          statusEl.textContent = 'Перезапускаем локальный API…';
-        } else if (payload.stage === 'done') {
-          tauri.core.invoke('engine_pack_status').then(updateEnginePackStatus).catch(() => {});
-        }
-      });
-    }
-    const status = await tauri.core.invoke('engine_pack_status');
-    updateEnginePackStatus(status);
-  } catch (error) {
-    statusEl.textContent = `Не удалось проверить пакет движков: ${String(error)}`;
-  }
-}
-
-async function removeEnginePack() {
-  const tauri = window.__TAURI__;
-  if (!tauri?.core?.invoke || state.enginePackInstalling) return;
-  if (!window.confirm('Удалить OCR-движки? Пакет ~1,2 ГБ придётся скачать заново.')) return;
-  state.enginePackInstalling = true;
-  const button = $('engine-pack-install');
-  const statusEl = $('engine-pack-status');
-  button.disabled = true;
-  button.textContent = 'Удаление…';
-  try {
-    const status = await tauri.core.invoke('remove_engine_pack');
-    updateEnginePackStatus(status);
-    toast('Движки OCR удалены', 'ok');
-    const deadline = Date.now() + 60000;
-    while (Date.now() < deadline) {
-      await new Promise((resolve) => window.setTimeout(resolve, 1000));
-      await refreshAutoApiUrl();
-      await checkHealth(true);
-      if (state.apiOnline && !state.engines?.docling && !state.engines?.marker) break;
-    }
-    updateEnginePackStatus(status);
-  } catch (error) {
-    statusEl.textContent = `Ошибка удаления движков OCR: ${String(error)}`;
-    toast(`Не удалось удалить движки OCR: ${String(error)}`, 'error');
-    button.disabled = false;
-    button.textContent = 'Удалить движки OCR (освободить ~2 ГБ)';
-  } finally {
-    state.enginePackInstalling = false;
-    if (state.enginePack) updateEnginePackStatus(state.enginePack);
-  }
-}
-
-async function onEnginePackClick() {
-  const status = state.enginePack;
-  const needsUpdate = Boolean(
-    status?.installed && status.version && status.expected_version && status.version !== status.expected_version,
-  );
-  if (status?.installed && !needsUpdate) {
-    await removeEnginePack();
-  } else {
-    await installEnginePack();
-  }
-}
-
-async function installEnginePack() {
-  const tauri = window.__TAURI__;
-  if (!tauri?.core?.invoke || state.enginePackInstalling) return;
-  state.enginePackInstalling = true;
-  const button = $('engine-pack-install');
-  const statusEl = $('engine-pack-status');
-  button.disabled = true;
-  button.textContent = 'Установка…';
-  try {
-    const status = await tauri.core.invoke('install_engine_pack');
-    updateEnginePackStatus(status);
-    toast('Движки OCR установлены, API перезапускается', 'ok');
-    const deadline = Date.now() + 90000;
-    while (Date.now() < deadline) {
-      await new Promise((resolve) => window.setTimeout(resolve, 1500));
-      await refreshAutoApiUrl();
-      await checkHealth(true);
-      if (state.apiOnline && (state.engines?.docling || state.engines?.marker)) break;
-    }
-    updateEnginePackStatus(status);
-  } catch (error) {
-    statusEl.textContent = `Ошибка установки движков OCR: ${String(error)}`;
-    toast(`Не удалось установить движки OCR: ${String(error)}`, 'error');
-    button.disabled = false;
-    button.textContent = 'Повторить установку OCR-движков';
-  } finally {
-    state.enginePackInstalling = false;
-    if (state.enginePack) updateEnginePackStatus(state.enginePack);
-  }
-}
-
-/* ------------------------------------------------------------------ UniDoc pack */
-
-const UNIDOC_PACK_SHA_PENDING_MESSAGE =
-  'Установка из приложения станет доступна после публикации релиза v0.2.2 (SHA-256 ещё не закреплён); локально задайте PDFTOALL_UNIDOC_PACK_URL и PDFTOALL_UNIDOC_PACK_SHA256.';
-const UNIDOC_PACK_OUTDATED_API_MESSAGE =
-  'Обновите OCR-движки (engine pack), чтобы управлять UniDoc из приложения: установленный API ещё не содержит /unidoc-pack.';
 
 function humanizeUnidocPackError(message) {
   const text = String(message || '');
-  if (/SHA-256 is not pinned/i.test(text)) return UNIDOC_PACK_SHA_PENDING_MESSAGE;
   if (/supported on Windows only/i.test(text)) {
-    return 'Управление пакетом UniDoc поддерживается только в Windows.';
+    return 'Автоустановка движка UniDoc поддерживается только в Windows.';
+  }
+  if (/SHA-256 is not pinned/i.test(text)) {
+    return 'В сборке не закреплён SHA-256 движка UniDoc — обновите приложение или задайте PDFTOALL_UNIDOC_PACK_URL/SHA256.';
   }
   return text;
 }
 
-function updateUnidocPackStatus(status) {
-  state.unidocPack = status || null;
-  const statusEl = $('unidoc-pack-status');
-  const installBtn = $('unidoc-pack-install');
-  const removeBtn = $('unidoc-pack-remove');
-  const busy = state.unidocPackBusy;
-  if (!status) {
-    statusEl.textContent = 'Проверяем движок UniDoc…';
-    installBtn.hidden = true;
-    removeBtn.hidden = true;
-    return;
-  }
-  const supported = status.supported !== false;
-  const installAvailable = status.install_available !== false;
-  if (!supported) {
-    statusEl.textContent = 'Управление пакетом UniDoc поддерживается только в Windows.';
-    installBtn.hidden = true;
-    removeBtn.hidden = true;
-    return;
-  }
-  const expected = status.expected_version || '0.2.0';
-  const outdated = Boolean(
-    status.installed && (status.update_available || (status.version && status.version !== expected)),
-  );
-  if (status.installed) {
-    if (outdated) {
-      statusEl.textContent = `Установлен UniDoc v${status.version || '?'}, доступна версия ${expected}.`
-        + (installAvailable ? '' : ` ${UNIDOC_PACK_SHA_PENDING_MESSAGE}`);
-      installBtn.textContent = busy === 'install' ? 'Обновление…' : `Обновить UniDoc до v${expected}`;
-      installBtn.hidden = !installAvailable;
-      installBtn.disabled = Boolean(busy) || !installAvailable;
-    } else {
-      statusEl.textContent = `Установлен движок UniDoc v${status.version || expected}.`;
-      installBtn.hidden = true;
-    }
-    removeBtn.hidden = false;
-    removeBtn.textContent = busy === 'remove' ? 'Удаление…' : 'Удалить движок UniDoc';
-    removeBtn.disabled = Boolean(busy);
-  } else {
-    if (!installAvailable) {
-      statusEl.textContent = `Движок UniDoc не установлен. ${UNIDOC_PACK_SHA_PENDING_MESSAGE}`;
-      installBtn.hidden = true;
-      removeBtn.hidden = true;
-      return;
-    }
-    const detail = status.error ? ` (${status.error})` : '';
-    statusEl.textContent = `Движок UniDoc не установлен${detail}. Отдельный пакет ~41 МБ, не входит в engine pack.`;
-    installBtn.hidden = false;
-    installBtn.textContent = busy === 'install' ? 'Установка…' : 'Установить движок UniDoc';
-    installBtn.disabled = Boolean(busy);
-    removeBtn.hidden = true;
-  }
-}
-
-async function refreshUnidocPack() {
-  if (!state.apiOnline) return;
+async function ensureUnidocPack({ force = false } = {}) {
+  if (!state.apiOnline) return false;
+  if (state.unidocAutoInstalling) return false;
+  if (state.unidocReady && !force) return true;
+  if (!force && state.unidocAutoAttempted) return false;
+  state.unidocAutoInstalling = true;
+  state.unidocAutoAttempted = true;
+  state.unidocBootstrapError = null;
+  showUnidocBootstrap('Проверяем движок распознавания UniDoc…');
   try {
     const response = await fetch(`${apiUrl()}/unidoc-pack`, { cache: 'no-store' });
-    if (response.status === 404) {
-      state.unidocPackLoaded = false;
-      state.unidocPack = null;
-      $('unidoc-pack-status').textContent = UNIDOC_PACK_OUTDATED_API_MESSAGE;
-      $('unidoc-pack-install').hidden = true;
-      $('unidoc-pack-remove').hidden = true;
-      return;
+    if (response.status === 404) throw new Error('Локальный API ещё не поддерживает установку UniDoc');
+    if (!response.ok) throw new Error(await errorDetail(response));
+    const status = await response.json();
+    const expected = String(status.expected_version || '');
+    const outdated = Boolean(
+      status.installed
+      && (status.update_available || (status.version && expected && status.version !== expected)),
+    );
+    if (status.installed && !outdated) {
+      state.unidocReady = true;
+      state.engines = { ...state.engines, unidoc: true };
+      showUnidocBootstrap('');
+      return true;
     }
-    if (!response.ok) throw new Error(await errorDetail(response));
-    const status = await response.json();
-    state.unidocPackLoaded = true;
-    if (status?.engines) updateEngineAvailability(status.engines);
-    updateUnidocPackStatus(status);
+    if (status.supported === false || status.install_available === false) {
+      throw new Error(status.error || 'Автоустановка UniDoc недоступна на этой системе');
+    }
+    showUnidocBootstrap(
+      status.installed
+        ? `Обновляем движок распознавания UniDoc до v${expected || 'новой версии'}…`
+        : 'Скачиваем и устанавливаем движок распознавания UniDoc (~41 МБ)…',
+    );
+    const installResponse = await fetch(`${apiUrl()}/unidoc-pack/install`, { method: 'POST' });
+    if (!installResponse.ok) throw new Error(await errorDetail(installResponse));
+    const installed = await installResponse.json();
+    state.unidocReady = Boolean(installed.installed);
+    if (!state.unidocReady) throw new Error(installed.error || 'UniDoc не установлен');
+    state.engines = { ...state.engines, unidoc: true };
+    showUnidocBootstrap('');
+    toast(`Движок распознавания UniDoc v${installed.version || installed.expected_version || ''} готов`, 'ok');
+    return true;
   } catch (error) {
-    state.unidocPackLoaded = false;
-    $('unidoc-pack-status').textContent = `Не удалось проверить движок UniDoc: ${humanizeUnidocPackError(error?.message || error)}`;
-    $('unidoc-pack-install').hidden = true;
-    $('unidoc-pack-remove').hidden = true;
-  }
-}
-
-async function refreshAfterUnidocChange(status) {
-  state.unidocPackBusy = null;
-  state.unidocPackLoaded = true;
-  if (status?.engines) updateEngineAvailability(status.engines);
-  updateUnidocPackStatus(status);
-  await refreshAutoApiUrl();
-  await checkHealth(true);
-  await refreshUnidocPack();
-}
-
-async function onUnidocInstallClick() {
-  if (state.unidocPackBusy) return;
-  if (!state.apiOnline) {
-    toast('Локальный API недоступен — установка UniDoc невозможна', 'error');
-    return;
-  }
-  state.unidocPackBusy = 'install';
-  updateUnidocPackStatus(state.unidocPack || { installed: false, expected_version: '0.2.0' });
-  $('unidoc-pack-status').textContent = 'Скачиваем и устанавливаем движок UniDoc (~41 МБ)…';
-  try {
-    const response = await fetch(`${apiUrl()}/unidoc-pack/install`, { method: 'POST' });
-    if (!response.ok) throw new Error(await errorDetail(response));
-    const status = await response.json();
-    updateUnidocPackStatus(status);
-    $('unidoc-pack-status').textContent = 'Движок UniDoc установлен — обновляем список движков…';
-    state.unidocPackLoaded = false;
-    await refreshAfterUnidocChange(status);
-    toast(`Движок UniDoc v${status?.version || status?.expected_version || ''} установлен`, 'ok');
-  } catch (error) {
-    state.unidocPackBusy = null;
     const message = humanizeUnidocPackError(error?.message || error);
-    updateUnidocPackStatus(state.unidocPack || { installed: false, expected_version: '0.2.0' });
-    $('unidoc-pack-status').textContent = `Ошибка установки UniDoc: ${message}`;
-    toast(`Не удалось установить движок UniDoc: ${message}`, 'error');
+    state.unidocReady = false;
+    state.unidocBootstrapError = message;
+    showUnidocBootstrap(`Не удалось установить движок UniDoc: ${message}`, { error: true, retry: true });
+    return false;
   } finally {
-    state.unidocPackBusy = null;
-  }
-}
-
-async function onUnidocRemoveClick() {
-  if (state.unidocPackBusy) return;
-  if (!state.apiOnline) {
-    toast('Локальный API недоступен — удаление UniDoc невозможно', 'error');
-    return;
-  }
-  if (!window.confirm('Удалить движок UniDoc? Пакет ~41 МБ придётся скачать заново.')) return;
-  state.unidocPackBusy = 'remove';
-  updateUnidocPackStatus(state.unidocPack || { installed: false, expected_version: '0.2.0' });
-  try {
-    const response = await fetch(`${apiUrl()}/unidoc-pack`, { method: 'DELETE' });
-    if (!response.ok) throw new Error(await errorDetail(response));
-    const status = await response.json();
-    updateUnidocPackStatus(status);
-    state.unidocPackLoaded = false;
-    await refreshAfterUnidocChange(status);
-    toast('Движок UniDoc удалён', 'ok');
-  } catch (error) {
-    state.unidocPackBusy = null;
-    const message = humanizeUnidocPackError(error?.message || error);
-    updateUnidocPackStatus(state.unidocPack || { installed: false, expected_version: '0.2.0' });
-    $('unidoc-pack-status').textContent = `Ошибка удаления UniDoc: ${message}`;
-    toast(`Не удалось удалить движок UniDoc: ${message}`, 'error');
-  } finally {
-    state.unidocPackBusy = null;
+    state.unidocAutoInstalling = false;
+    const retry = $('unidoc-bootstrap-retry');
+    if (retry && !retry.hidden) retry.disabled = false;
   }
 }
 
@@ -532,12 +275,11 @@ async function checkHealth(silent = false) {
     state.apiEverOnline = true;
     state.apiLastOnlineAt = Date.now();
     $('api-status').className = 'api-pill api-online';
-    const engines = Object.entries(data.engines || {}).filter(([, ok]) => ok).map(([name]) => name).join(', ');
+    state.engines = { native: true, ...(data.engines || {}) };
     $('api-status-text').textContent = `API на связи · ${data.version || ''}`;
-    $('api-status').title = `Доступные движки: ${engines || 'native'}`;
-    updateEngineAvailability(data.engines || {});
-    if ((!wasOnline || !state.unidocPackLoaded) && !state.unidocPackBusy) {
-      refreshUnidocPack();
+    $('api-status').title = `Движок: UniDoc${state.engines.unidoc ? ' установлен' : ' — проверяем/устанавливаем'}`;
+    if (!state.unidocReady && !state.unidocAutoAttempted) {
+      ensureUnidocPack();
     }
     $('api-hint').textContent = 'Локальный сервис отвечает; документы обрабатываются на этом компьютере.';
     if (!silent) toast('Локальный API доступен', 'ok');
@@ -602,7 +344,6 @@ function addFiles(fileList) {
     toast('Нужны PDF или изображения (PNG, JPG, WebP, BMP, TIFF, GIF) — другие форматы не поддерживаются', 'warn');
     return;
   }
-  const hasImage = incoming.some(isImageFile);
   for (const file of incoming) {
     state.items.push({
       id: `f${++state.idSeq}`,
@@ -617,22 +358,13 @@ function addFiles(fileList) {
       outputs: null,
       zipBytes: null,
       formats: [],
-      engine: 'native',
+      engine: 'unidoc',
       pollFailures: 0,
     });
   }
   if (!state.selectedId) state.selectedId = state.items[0].id;
   renderAll();
   toast(`Добавлено файлов: ${incoming.length}`, 'ok');
-  if (
-    hasImage
-    && $('engine-select').value === 'auto'
-    && state.apiOnline
-    && !state.engines?.docling
-    && !state.engines?.marker
-  ) {
-    toast('Для редактируемого текста из изображений установите движки OCR (кнопка в панели слева). Без них auto не распознаёт изображения; native вставит их картинкой.', 'warn');
-  }
 }
 
 async function removeItem(item) {
@@ -683,20 +415,17 @@ function statusText(item) {
 
 function humanizeJobError(message) {
   const text = String(message || '');
-  if (/image OCR needs an OCR engine/i.test(text)) {
-    return 'Для редактируемого текста из изображения нужен OCR-движок. Установите движки OCR в панели слева — изображение распознаётся в редактируемый текст. Либо выберите движок native, тогда изображение будет вставлено картинкой.';
+  if (/image OCR needs an OCR engine|no OCR engine is installed/i.test(text)) {
+    return 'Для распознавания изображения нужен движок UniDoc. Он скачивается автоматически при запуске приложения; при ошибке сети нажмите «Повторить» в панели слева.';
   }
-  if (/no OCR engine is installed/i.test(text)) {
-    return 'Для этого файла нужен OCR-движок. Установите движки OCR в панели слева (кнопка «Установить движки OCR») или выберите native — страницы будут вставлены картинками.';
-  }
-  if (/unidoc engine binary not found/i.test(text)) {
-    return 'Движок UniDoc не установлен. Установите его в панели слева (кнопка «Установить движок UniDoc») или задайте переменную UNIDOC_ENGINE_BIN / добавьте unidoc-engine в PATH.';
+  if (/unidoc engine binary not found|UniDoc engine is not installed/i.test(text)) {
+    return 'Движок распознавания UniDoc ещё не готов. Он скачивается автоматически при запуске приложения; при ошибке сети нажмите «Повторить» в панели слева.';
   }
   if (/unidoc engine timed out/i.test(text)) {
     return 'Движок UniDoc не успел обработать файл (таймаут). Увеличьте значение UNIDOC_TIMEOUT (в секундах) или упростите документ.';
   }
   if (/unidoc failed \(exit 3\)|fetch_models\.py|UNIDOC_MODELS_DIR/i.test(text)) {
-    return 'OCR-модели UniDoc не найдены или не загрузились. Переустановите движок UniDoc в панели слева или укажите каталог моделей через UNIDOC_MODELS_DIR.';
+    return 'OCR-модели UniDoc не найдены или не загрузились. Удалите папку UniDoc в %LOCALAPPDATA%\\PdfToAll\\unidoc и перезапустите приложение — движок скачается автоматически.';
   }
   if (/PDF is password-protected/i.test(text)) {
     return 'PDF защищён паролем — снимите пароль и повторите конвертацию.';
@@ -1124,7 +853,7 @@ async function startAll() {
       return;
     }
   }
-  const engine = $('engine-select').value;
+  const engine = 'unidoc';
   const docxMode = $('docx-mode-select').value;
   const targets = state.items.filter((item) => ['ready', 'failed', 'cancelled'].includes(item.status));
   if (!targets.length) return;
@@ -1193,11 +922,11 @@ function placeholderForStatus(item) {
       startAll();
     });
     wrap.appendChild(retry);
-    if (/OCR-движ/i.test(errorText) && !state.engines?.docling && !state.engines?.marker) {
-      const install = el('button', 'btn btn-primary', 'Установить движки OCR');
+    if (/UniDoc|движок распознавания/i.test(errorText)) {
+      const install = el('button', 'btn btn-primary', 'Повторить установку UniDoc');
       install.type = 'button';
       install.addEventListener('click', () => {
-        onEnginePackClick();
+        ensureUnidocPack({ force: true });
       });
       wrap.appendChild(install);
     }
@@ -1614,12 +1343,8 @@ apiInput.addEventListener('keydown', (event) => {
     checkHealth(false);
   }
 });
-$('engine-pack-install').addEventListener('click', onEnginePackClick);
-$('unidoc-pack-install').addEventListener('click', onUnidocInstallClick);
-$('unidoc-pack-remove').addEventListener('click', onUnidocRemoveClick);
-$('engine-select').addEventListener('change', () => {
-  updateEngineHint();
-  saveSettings();
+$('unidoc-bootstrap-retry').addEventListener('click', () => {
+  ensureUnidocPack({ force: true });
 });
 for (const fmt of FORMATS) {
   $(`fmt-${fmt}`).addEventListener('change', saveSettings);
@@ -1662,7 +1387,6 @@ window.addEventListener('beforeunload', () => {
 async function boot() {
   await refreshAutoApiUrl();
   renderAll();
-  initEnginePack();
   checkHealth(true);
   scheduleHealth();
 }

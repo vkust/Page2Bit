@@ -1,7 +1,6 @@
 """Experimental `unidoc` engine adapter: JSON contract mapping, errors, CLI/UI wiring."""
 
 import json
-import re
 import subprocess
 from pathlib import Path
 
@@ -293,7 +292,8 @@ def test_ui_humanizes_unidoc_errors():
     js = (root / "desktop/web/app.js").read_text(encoding="utf-8")
     for needle in (
         "unidoc engine binary not found",
-        "UniDoc не установлен",
+        "Движок распознавания UniDoc",
+        "автоматически",
         "timed out",
         "UNIDOC_TIMEOUT",
         "fetch_models",
@@ -352,11 +352,10 @@ def test_engine_registry_cli_and_ui_expose_unidoc(monkeypatch, capsys):
     assert main(["engines"]) == 0
     out = capsys.readouterr().out
     assert "unidoc" in out and "not installed" in out
+    assert "docling" not in out and "marker" not in out
     root = Path(__file__).resolve().parents[1]
     html = (root / "desktop/web/index.html").read_text(encoding="utf-8")
-    js = (root / "desktop/web/app.js").read_text(encoding="utf-8")
-    assert 'value="unidoc"' in html
-    assert "unidoc:" in js and "UNIDOC_ENGINE_BIN" in js
+    assert 'id="engine-select"' not in html
 
 
 def test_cli_convert_unidoc_with_fake_binary(monkeypatch, sample_pdf, out_dir):
@@ -617,72 +616,6 @@ def test_fake_payload_converts_to_all_renderers_with_content(monkeypatch, sample
     # Layout renders all four requested formats too.
     for ext in ("xlsx", "pptx", "md"):
         assert Path(layout[ext]).stat().st_size > (100 if ext == "md" else 1000), ext
-
-
-def test_ui_unidoc_pack_block_buttons_and_api_routes():
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "desktop/web/index.html").read_text(encoding="utf-8")
-    js = (root / "desktop/web/app.js").read_text(encoding="utf-8")
-    assert 'id="unidoc-pack-block"' in html
-    assert "Движок UniDoc" in html and "~41 МБ" in html
-    assert 'id="unidoc-pack-status"' in html
-    assert 'id="unidoc-pack-install"' in html
-    assert 'id="unidoc-pack-remove"' in html
-    # Existing engine select option and engine pack block stay intact.
-    assert '<option value="unidoc">' in html
-    assert 'id="engine-pack-block"' in html and 'id="engine-pack-install"' in html
-    for marker in (
-        "/unidoc-pack",
-        "/unidoc-pack/install",
-        "method: 'DELETE'",
-        "unidoc-pack-status",
-        "unidoc-pack-install",
-        "unidoc-pack-remove",
-        "refreshUnidocPack",
-        "updateEngineAvailability",
-        "response.status === 404",
-        "UNIDOC_PACK_OUTDATED_API_MESSAGE",
-        "Обновите OCR-движки (engine pack), чтобы управлять UniDoc из приложения",
-        "UNIDOC_PACK_SHA_PENDING_MESSAGE",
-        "станет доступна после публикации релиза v0.2.2",
-        "PDFTOALL_UNIDOC_PACK_URL",
-        "PDFTOALL_UNIDOC_PACK_SHA256",
-        "humanizeUnidocPackError",
-        "status.supported !== false",
-        "status.install_available !== false",
-    ):
-        assert marker in js, marker
-    # auto routing hint documents UniDoc participation; engine pack UI hints remain intact.
-    assert "auto: 'auto запускает detect()" in js
-    assert "UniDoc (если установлен)" in js
-    assert "engine_pack_status" in js and "install_engine_pack" in js
-
-
-def test_ui_engine_pack_status_refreshes_after_install_and_remove():
-    root = Path(__file__).resolve().parents[1]
-    js = (root / "desktop/web/app.js").read_text(encoding="utf-8")
-    for name in ("installEnginePack", "removeEnginePack"):
-        match = re.search(rf"async function {name}\(\) \{{(.*?)\n\}}\n", js, re.S)
-        assert match, name
-        body = match.group(1)
-        final = body[body.rfind("finally {") :]
-        reset = final.index("state.enginePackInstalling = false;")
-        # The button's disabled state is rendered from enginePackInstalling, so
-        # the status must be re-rendered after that flag is cleared.
-        assert "updateEnginePackStatus(state.enginePack)" in final[reset:], name
-
-
-def test_ui_unidoc_availability_hint_and_job_paths_are_wired():
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "desktop/web/index.html").read_text(encoding="utf-8")
-    js = (root / "desktop/web/app.js").read_text(encoding="utf-8")
-    assert '<option value="unidoc">' in html
-    assert "UNIDOC_ENGINE_BIN" in js and "ENGINE_HINTS" in js
-    assert "unidoc: 'UniDoc" in js
-    # Disabled state + hint for missing binary, and engine=unidoc form field.
-    assert "option.disabled = !state.engines[option.value]" in js
-    assert "state.engines?.unidoc" in js
-    assert "fd.append('engine'" in js or 'fd.append("engine"' in js
 
 
 def test_adapter_rejects_bad_image_data_and_start_failure(monkeypatch, sample_pdf):
