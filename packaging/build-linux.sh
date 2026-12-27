@@ -54,11 +54,13 @@ case "$VERSION_TEXT" in
   *) echo "frozen binary version mismatch: got '$VERSION_TEXT', expected $VERSION" >&2; exit 1 ;;
 esac
 "$BIN" info samples/quarterly-review.pdf
-"$BIN" convert samples/quarterly-review.pdf -o "$BUILD/smoke"
-for fmt in docx pptx xlsx; do
+# Explicit native is the hidden diagnostic parser: the default auto engine
+# (UniDoc) is downloaded at desktop startup, not bundled into this smoke venv.
+"$BIN" convert samples/quarterly-review.pdf -e native -o "$BUILD/smoke"
+for fmt in docx pptx xlsx md; do
   test -s "$BUILD/smoke/quarterly-review.$fmt"
 done
-echo "smoke conversion ok (docx, pptx, xlsx)"
+echo "smoke conversion ok (docx, pptx, xlsx, md)"
 
 echo "== API smoke test =="
 SMOKE_PORT="${PDFTOALL_SMOKE_PORT:-18765}"

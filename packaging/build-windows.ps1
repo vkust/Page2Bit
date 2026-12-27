@@ -62,15 +62,17 @@ if ($LASTEXITCODE -ne 0) { throw "frozen binary cannot parse a PDF" }
 $smoke = Join-Path $buildDir "smoke"
 Remove-Item -Recurse -Force $smoke -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $smoke | Out-Null
-& $exe convert samples/quarterly-review.pdf -o $smoke
+# Explicit native is the hidden diagnostic parser: the default auto engine
+# (UniDoc) is downloaded at desktop startup, not bundled into this smoke venv.
+& $exe convert samples/quarterly-review.pdf -e native -o $smoke
 if ($LASTEXITCODE -ne 0) { throw "frozen binary cannot convert a PDF" }
-foreach ($fmt in @("docx", "pptx", "xlsx")) {
+foreach ($fmt in @("docx", "pptx", "xlsx", "md")) {
     $produced = Join-Path $smoke "quarterly-review.$fmt"
     if (-not (Test-Path $produced) -or (Get-Item $produced).Length -lt 1000) {
         throw "smoke conversion did not produce $fmt"
     }
 }
-Write-Host "smoke conversion ok (docx, pptx, xlsx)"
+Write-Host "smoke conversion ok (docx, pptx, xlsx, md)"
 
 Write-Host "== API smoke test =="
 $servePort = 18765
