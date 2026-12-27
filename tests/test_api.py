@@ -61,12 +61,12 @@ def test_convert_single_and_zip(sample_pdf):
     data = open(sample_pdf, "rb").read()
 
     r = client.post("/convert", files={"file": ("sample.pdf", io.BytesIO(data), "application/pdf")},
-                    data={"formats": "docx"})
+                    data={"formats": "docx", "engine": "native"})
     assert r.status_code == 200, r.text
     assert r.content[:2] == b"PK"
 
     r = client.post("/convert", files={"file": ("sample.pdf", io.BytesIO(data), "application/pdf")},
-                    data={"formats": "docx,xlsx"})
+                    data={"formats": "docx,xlsx", "engine": "native"})
     assert r.status_code == 200
     with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
         names = zf.namelist()
@@ -85,7 +85,7 @@ def test_convert_docx_mode_layout_and_flow(sample_pdf):
     layout = client.post(
         "/convert",
         files={"file": ("sample.pdf", io.BytesIO(data), "application/pdf")},
-        data={"formats": "docx", "docx_mode": "layout"},
+        data={"formats": "docx", "docx_mode": "layout", "engine": "native"},
     )
     assert layout.status_code == 200
     layout_doc = Docx(io.BytesIO(layout.content))
@@ -95,7 +95,7 @@ def test_convert_docx_mode_layout_and_flow(sample_pdf):
     flow = client.post(
         "/convert",
         files={"file": ("sample.pdf", io.BytesIO(data), "application/pdf")},
-        data={"formats": "docx", "docx_mode": "flow"},
+        data={"formats": "docx", "docx_mode": "flow", "engine": "native"},
     )
     assert flow.status_code == 200
     flow_doc = Docx(io.BytesIO(flow.content))
@@ -154,7 +154,7 @@ def test_convert_cleans_temp_dirs_on_success_and_failure(sample_pdf, tmp_path):
         response = client.post(
             "/convert",
             files={"file": ("sample.pdf", io.BytesIO(data), "application/pdf")},
-            data={"formats": formats},
+            data={"formats": formats, "engine": "native"},
         )
         assert response.status_code == 200
         assert response.content[:2] == b"PK"
@@ -221,7 +221,7 @@ def test_api_markdown_format_and_alias(sample_pdf):
     converted = client.post(
         "/convert",
         files={"file": ("sample.pdf", io.BytesIO(data), "application/pdf")},
-        data={"formats": "markdown", "docx_mode": "flow"},
+        data={"formats": "markdown", "docx_mode": "flow", "engine": "native"},
     )
     assert converted.status_code == 200, converted.text
     assert "sample.md" in converted.headers.get("content-disposition", "")
@@ -264,7 +264,7 @@ def test_convert_runs_off_event_loop(sample_pdf, monkeypatch):
     response = client.post(
         "/convert",
         files={"file": ("sample.pdf", io.BytesIO(open(sample_pdf, "rb").read()), "application/pdf")},
-        data={"formats": "docx"},
+        data={"formats": "docx", "engine": "native"},
     )
     assert response.status_code == 200
     assert seen == {"in_event_loop": False}
@@ -275,7 +275,7 @@ def test_jobs_docx_mode_flow_snapshot_and_result(sample_pdf):
     response = client.post(
         "/jobs",
         files=[("files", ("flow.pdf", io.BytesIO(data), "application/pdf"))],
-        data={"formats": "docx", "docx_mode": "flow"},
+        data={"formats": "docx", "docx_mode": "flow", "engine": "native"},
     )
     assert response.status_code == 202, response.text
     created = response.json()
@@ -297,7 +297,7 @@ def test_jobs_batch_flow_progress_result_delete(sample_pdf):
         ("files", ("alpha.pdf", io.BytesIO(data), "application/pdf")),
         ("files", ("beta.pdf", io.BytesIO(data), "application/pdf")),
     ]
-    response = client.post("/jobs", files=files, data={"formats": "docx,pptx"})
+    response = client.post("/jobs", files=files, data={"formats": "docx,pptx", "engine": "native"})
     assert response.status_code == 202, response.text
     created = response.json()
     job_id = created["id"]

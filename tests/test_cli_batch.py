@@ -18,7 +18,7 @@ def test_cli_batch_files_and_json(sample_pdf, tmp_path, capsys):
     shutil.copyfile(sample_pdf, second)
     out = tmp_path / "out"
 
-    code = main(["convert", str(first), str(second), "-o", str(out), "-f", "docx,xlsx", "--json"])
+    code = main(["convert", str(first), str(second), "-o", str(out), "-f", "docx,xlsx", "-e", "native", "--json"])
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["errors"] == {}
@@ -40,7 +40,7 @@ def test_cli_batch_directory_recursive_and_continue_on_error(sample_pdf, tmp_pat
     (folder / "bad.pdf").write_bytes(b"not a pdf" * 30)
     out = tmp_path / "out"
 
-    code = main(["convert", str(folder), "-o", str(out), "-f", "docx", "--json"])
+    code = main(["convert", str(folder), "-o", str(out), "-f", "docx", "-e", "native", "--json"])
     assert code == 2
     captured = capsys.readouterr()
     payload = json.loads(captured.out)
@@ -54,7 +54,7 @@ def test_cli_batch_directory_recursive_and_continue_on_error(sample_pdf, tmp_pat
 
 
 def test_cli_progress_flag(sample_pdf, tmp_path, capsys):
-    code = main(["convert", sample_pdf, "-o", str(tmp_path), "-f", "docx", "--progress"])
+    code = main(["convert", sample_pdf, "-o", str(tmp_path), "-f", "docx", "-e", "native", "--progress"])
     assert code == 0
     err = capsys.readouterr().err
     assert "parse" in err and "render docx" in err and "100%" in err

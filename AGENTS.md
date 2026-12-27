@@ -63,7 +63,8 @@ PdfToAll. Читай целиком перед первой правкой: зд
   ещё не идеальны); `quarterly-review` — 3 стр., 2 таблицы. `benchmarks/docx_audit.py`/`quality_cases.py`
   требуют env `UNIDOC_ENGINE_BIN`, `PDFIUM_PATH`, `ORT_DYLIB_PATH`, `UNIDOC_MODELS_DIR`.
 - Тесты PdfToAll: **234 passed, 5 skipped** (`pdf` full; 3 новых opt-in real-file качества пропущены без
-  `PDFTOALL_QUALITY_REAL=1`, 2 старых skip), `ruff check src tests packaging benchmarks` чистый,
+  `PDFTOALL_QUALITY_REAL=1`, 2 старых skip; в окружении без установленного UniDoc —
+  **232 passed, 7 skipped**, тесты API/CLI для native-путей явно передают `engine=native`), `ruff check src tests packaging benchmarks` чистый,
   `node --check` всех web-файлов чистый, `version.py --check` → 0.1.36. Новые: `tests/test_ui_single_engine.py`,
   `tests/test_quality_cases.py`, `benchmarks/quality_cases.py`.
 

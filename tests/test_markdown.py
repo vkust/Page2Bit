@@ -220,7 +220,7 @@ def test_render_markdown_sample_pdf_and_cli_alias(tmp_path, sample_pdf):
     assert "md-page-break" in text
 
     alias_dir = tmp_path / "alias"
-    assert main(["convert", sample_pdf, "-o", str(alias_dir), "-f", "markdown", "--json"]) == 0
+    assert main(["convert", sample_pdf, "-o", str(alias_dir), "-f", "markdown", "-e", "native", "--json"]) == 0
     assert (alias_dir / "sample.md").read_text(encoding="utf-8") == text
 
     direct = tmp_path / "direct.md"

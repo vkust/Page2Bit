@@ -69,11 +69,11 @@ def test_docx_flow_mode_keeps_word_styles(sample_pdf, out_dir):
 
 def test_cli_docx_mode_flow_and_invalid(sample_pdf, tmp_path, capsys):
     flow_dir = tmp_path / "flow"
-    assert main(["convert", sample_pdf, "-o", str(flow_dir), "-f", "docx", "--docx-mode", "flow"]) == 0
+    assert main(["convert", sample_pdf, "-o", str(flow_dir), "-f", "docx", "-e", "native", "--docx-mode", "flow"]) == 0
     styles = {p.style.name for p in Docx(flow_dir / "sample.docx").paragraphs}
     assert "List Bullet" in styles
     with pytest.raises(SystemExit):
-        main(["convert", sample_pdf, "-o", str(tmp_path / "bad"), "--docx-mode", "bogus"])
+        main(["convert", sample_pdf, "-o", str(tmp_path / "bad"), "-e", "native", "--docx-mode", "bogus"])
 
 
 def test_pptx_output(sample_pdf, out_dir):
@@ -102,7 +102,7 @@ def test_xlsx_output(sample_pdf, out_dir):
 
 
 def test_cli_convert_all(sample_pdf, out_dir, capsys):
-    code = main(["convert", sample_pdf, "-o", out_dir, "-f", "docx,pptx,xlsx", "--json"])
+    code = main(["convert", sample_pdf, "-o", out_dir, "-f", "docx,pptx,xlsx", "-e", "native", "--json"])
     assert code == 0
     printed = capsys.readouterr().out
     assert "docx" in printed and "pptx" in printed and "xlsx" in printed
