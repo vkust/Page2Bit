@@ -846,6 +846,13 @@ def test_docx_layout_line_width_fit_and_star_footnote(monkeypatch, tmp_path):
     assert docx_layout._fit_line_spacing(line, block, "Arial", 10.0, 42.0) > 0
     monkeypatch.setattr(docx_layout, "_measure_line_width", lambda *args: 40.0)
     assert docx_render._flow_line_char_spacing(line, block, "Arial", 10.0) == 0
+    # Flow mode caps negative tracking at -0.8pt per char instead of -4pt so
+    # Word letters never collide when a line is too wide.
+    monkeypatch.setattr(docx_layout, "_measure_line_width", lambda *args: 200.0)
+    assert docx_render._flow_line_char_spacing(line, block, "Arial", 10.0) == -16
+    assert docx_render._line_spacing_plan(
+        line, block, line.runs, "Arial", 10.0, target_width=80.0
+    )[0] == -16
 
     cell = TableCell(
         text="one\ntwo",

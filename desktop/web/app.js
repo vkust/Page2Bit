@@ -280,6 +280,10 @@ async function checkHealth(silent = false) {
     $('api-status').className = 'api-pill api-online';
     state.engines = { native: true, ...(data.engines || {}) };
     $('api-status-text').textContent = `API на связи · ${data.version || ''}`;
+    const footer = $('sidebar-footer');
+    if (footer && data.version) {
+      footer.textContent = `v${data.version} · Tauri 2 · офлайн-предпросмотр`;
+    }
     $('api-status').title = `Движок: UniDoc${state.engines.unidoc ? ' установлен' : ' — проверяем/устанавливаем'}`;
     if (!state.unidocReady && !state.unidocAutoAttempted) {
       ensureUnidocPack();

@@ -35,11 +35,27 @@ def _table(rows: list[list[str]]) -> Table:
 
 
 def _plan_doc() -> Document:
+    page1 = Page(
+        number=1,
+        width=595,
+        height=842,
+        blocks=[
+            Block(
+                kind="paragraph",
+                text=(
+                    "СОГЛАСОВАНО Председатель профкома МАОУ СОШ № 1 Нужин Ю.А. "
+                    "УТВЕРЖДЕНО Директор МАОУ СОШ № 1 Четвертак О.В. "
+                    "Приказ № 306-А от «14» декабря 2026"
+                ),
+                bbox=[0, 0, 10, 10],
+            )
+        ],
+    )
     page2 = Page(
         number=2,
         width=595,
         height=842,
-        blocks=[Block(kind="paragraph", text="предупреждение коррупционных правонарушений; коррупции»;", bbox=[0, 0, 10, 10])],
+        blocks=[Block(kind="paragraph", text="предупреждение коррупционных правонарушений; коррупции»; № 273-ФЗ", bbox=[0, 0, 10, 10])],
     )
     page3 = Page(
         number=3,
@@ -87,7 +103,6 @@ def _plan_doc() -> Document:
             ["18.", "Контроль", "декабрь", "Директор"],
         ]))],
     )
-    page1 = Page(number=1, width=595, height=842, blocks=[])
     return Document(pages=[page1, page2, page3, page4, page5, page6])
 
 

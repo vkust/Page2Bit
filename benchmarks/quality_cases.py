@@ -31,11 +31,28 @@ from pdftoall import parse  # noqa: E402
 from pdftoall.engines import resolve_engine  # noqa: E402
 from pdftoall.model import Document  # noqa: E402
 
-PLAN_FORBIDDEN = ("^ddo", "иинәтноd", "хнноипd", "ә")
+PLAN_FORBIDDEN = (
+    "^ddo",
+    "иинәтноd",
+    "хнноипd",
+    "ә",
+    "Председа W",
+    "ЕНИЕ*М",
+    "273-Ф3",
+    "Директor",
+    "Diректor",
+    "приема|",
+    "школы|",
+    "[специалист",
+)
 PLAN_REQUIRED = (
     "предупреждение коррупционных правонарушений",
     "оптимизация и конкретизация",
     "коррупции»;",
+    "Председатель профкома МАОУ СОШ № 1",
+    "Четвертак О.В.",
+    "Приказ № 306-А",
+    "273-ФЗ",
 )
 
 
@@ -135,6 +152,23 @@ def check_plan(doc: Document) -> list[str]:
         cols = table_columns(table)
         if cols != 4:
             errors.append(f"page {page_number}: expected 4 columns, got {cols}")
+        if table.cells:
+            for row_cells in table.cells:
+                for cell in row_cells or []:
+                    if not cell or not cell.text:
+                        continue
+                    text = cell.text
+                    if any(ch in text for ch in "|[]"):
+                        errors.append(
+                            f"page {page_number}: border artifact in cell {text!r}"
+                        )
+                    for word in re.findall(r"[A-Za-zА-Яа-яЁё]+", text):
+                        has_latin = any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in word)
+                        has_cyrillic = any("А" <= ch <= "я" or ch in "Ёё" for ch in word)
+                        if has_latin and has_cyrillic:
+                            errors.append(
+                                f"page {page_number}: mixed-script cell token {word!r}"
+                            )
         for row in table.rows:
             joined = " ".join(cell for cell in row if cell)
             for cell in row:

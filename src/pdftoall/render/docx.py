@@ -486,7 +486,9 @@ def _line_spacing_plan(
         return 0, None
     if delta < 0.0:
         spacing = min(-1, math.floor(delta * 20.0 / text_len))
-        return max(-80, min(0, spacing)), None
+        # Do not compress characters so far that Word letters collide; a
+        # wider line may wrap and stay readable in flow mode.
+        return max(-16, min(0, spacing)), None
     candidate = round(delta * 20.0 / text_len)
     if 0 < candidate <= 8:
         return candidate, None
@@ -984,7 +986,10 @@ def _flow_line_char_spacing(
                 return 0
             return min(8, spacing)
         spacing = min(-1, math.floor(delta * 20.0 / text_len))
-        return max(-80, min(0, spacing))
+        # Flow mode must stay editable/readable: huge negative tracking made
+        # letters collide in Word when OCR/metrics overestimated the line
+        # width. Let a too-wide line wrap instead of compressing by >0.8pt.
+        return max(-16, min(0, spacing))
     except Exception:
         return 0
 
@@ -1438,17 +1443,20 @@ def _render_flow_table(
                 left_pad = _clamp(target_x - cell_left - b_off, 0.0, cell_width)
                 right_pad = 0.0
             elif native_meta:
+                # Zero OCR/estimated cell margins make text touch or cross
+                # the table rules; keep a small visual gutter on every side.
+                min_pad = 3.0
                 if align == "right":
-                    left_pad = 0.0
-                    right_pad = _clamp(cell.pad_right or 0.0, 0.0, 14.0)
+                    left_pad = min_pad
+                    right_pad = max(min_pad, _clamp(cell.pad_right or 0.0, 0.0, 14.0))
                 elif align == "center":
-                    left_pad = right_pad = 0.0
+                    left_pad = right_pad = min_pad
                 elif align == "justify":
-                    left_pad = _clamp(cell.pad_left or 0.0, 0.0, 16.0)
-                    right_pad = _clamp(cell.pad_right or 0.0, 0.0, 16.0)
+                    left_pad = max(min_pad, _clamp(cell.pad_left or 0.0, 0.0, 16.0))
+                    right_pad = max(min_pad, _clamp(cell.pad_right or 0.0, 0.0, 16.0))
                 else:
-                    left_pad = _clamp(cell.pad_left or 0.0, 0.0, 16.0)
-                    right_pad = 0.0
+                    left_pad = max(min_pad, _clamp(cell.pad_left or 0.0, 0.0, 16.0))
+                    right_pad = min_pad
             else:
                 left_pad = right_pad = 2.0
                 if align == "center":
@@ -2866,6 +2874,11 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                 paragraph.paragraph_format.right_indent = Pt(right_indent)
             if manual_layout:
                 paragraph.paragraph_format.right_indent = Pt(-2.0)
+            elif any(getattr(line, "tab_stops", None) for line in lines):
+                # Word metrics can be a few points wider than Pillow's; give
+                # tab-separated columns a little right-edge slack so the last
+                # word does not wrap onto a stray line.
+                paragraph.paragraph_format.right_indent = Pt(-8.0)
             if manual_layout:
                 stops: list[float] = []
                 for line in lines:
@@ -3145,7 +3158,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                                         delta * 20.0 / max(len(body_text), 1)
                                     ),
                                 )
-                                body_spacing = max(-80, candidate)
+                                body_spacing = max(-16, candidate)
                             elif allow_space_plan:
                                 candidate = round(
                                     delta * 20.0 / max(len(body_text), 1)
@@ -3465,6 +3478,11 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                             )
                     elif left_indent > 0.25:
                         paragraph.paragraph_format.left_indent = Pt(left_indent)
+                    if len(fragments) > 1 or getattr(first_line, "tab_stops", None):
+                        # Tab-separated columns can be a few points wider in
+                        # Word than Pillow measures; keep the last word on the
+                        # row instead of wrapping it to the left margin.
+                        paragraph.paragraph_format.right_indent = Pt(-8.0)
                 paragraph.paragraph_format.space_before = Pt(0)
                 paragraph.paragraph_format.space_after = Pt(0)
                 paragraph.paragraph_format.first_line_indent = Pt(0)

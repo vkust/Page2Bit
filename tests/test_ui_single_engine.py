@@ -53,8 +53,10 @@ def test_ui_has_no_engine_controls_and_bootstrap_status():
         'id="unidoc-bootstrap-retry"',
         'id="docx-mode-select"',
         'id="fmt-docx"',
+        'id="sidebar-footer"',
     ):
         assert required in html, required
+    assert "v0.1.36" not in html
 
 
 def test_app_js_auto_installs_unidoc_and_uses_unidoc_jobs():
@@ -81,5 +83,6 @@ def test_app_js_auto_installs_unidoc_and_uses_unidoc_jobs():
         "engine = 'unidoc'",
         "fd.append('engine', engine)",
         "ensureUnidocPack(",
+        "$('sidebar-footer')",
     ):
         assert required in js, required
