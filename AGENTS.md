@@ -4,6 +4,76 @@
 PdfToAll. Читай целиком перед первой правкой: здесь то, что уже проверено запуском, и то, что
 выглядит рабочим, но не проверено.
 
+## 27.12.2026 — единый движок UniDoc, автоустановка и качество DOCX (ветка `single-engine-unidoc-quality`)
+
+Дизайн и планы: `docs/superpowers/specs/2026-12-27-single-engine-quality-design.md`,
+`docs/superpowers/plans/2026-12-27-single-engine-shell-plan.md`,
+`docs/superpowers/plans/2026-12-27-unidoc-quality-plan.md`; реестры исполнения —
+`.superpowers/sdd/2026-12-27-*/progress.md` (git-ignored).
+
+**Архитектура и оболочка (PdfToAll, ветка от `5b34183`):**
+- `auto` всегда выбирает UniDoc; `docling`/`marker` удалены из `engines.py`, extras `pyproject.toml`,
+  сборки engine pack (`.github/workflows/engine-pack.yml`, `packaging/build_engine_pack.py`,
+  `warm_engine_pack_models.py`, `tests/test_engine_pack.py`) и UI. `native` остался скрытым
+  диагностическим/тестовым парсером (в UI не выбирается; библиотечные `parse()/convert()` сохраняют
+  default `native` для внутренних тестов, CLI/API/jobs defaults — `auto`, UI шлёт `unidoc`).
+  Коммиты: `3fcb3de` (routing), `7f8902e` (удаление адаптеров/engine pack).
+- `desktop/src-tauri/src/main.rs` больше не содержит engine-pack команд/загрузчика и всегда запускает
+  `pdftoall-api.exe serve`; legacy `%LOCALAPPDATA%\PdfToAll\engines` удаляется best-effort при старте
+  (`c8a9816`); `cargo check --locked` в `desktop/src-tauri` проходит.
+- UI (`desktop/web/index.html`, `app.js`): удалены селектор движка, блоки engine pack и ручные кнопки UniDoc;
+  после `/health` фронтенд вызывает `ensureUnidocPack()`: GET `/unidoc-pack`, при отсутствии/устаревании —
+  автоматический POST `/unidoc-pack/install` (один раз; при ошибке — кнопка «Повторить»). Используется
+  существующий проверенный `unidoc_pack.py` (pinned SHA-256, безопасная распаковка, атомарная замена).
+  Все задания уходят с `engine=unidoc`. Коммит `893c6ed`; тесты `tests/test_ui_single_engine.py`.
+- Python-процесс (`python`/`pdftoall-api`) — это API, задания и рендереры DOCX/XLSX/PPTX/MD; Rust-UniDoc
+  только парсит PDF/сканы/изображения в JSON. Это ожидаемо и отражено в README/AGENTS.
+
+**Качество UniDoc (репозиторий `../unidoc-engine`, ветка `fix/quality-plan-2026-12-27` от `fb49275`):**
+- `4ad7738` — фоновый слой: `GraphicPrimitive.polyline` с точной геометрией Line/Curve, без заливки bbox;
+  `stroke_width` масштабируется матрицей пути (у формул PDFium отдавал 16/32pt при масштабе ~0.03), из-за
+  чего были чёрные кляксы. `background.rs` рисует полилинии; rect-логика сохранена.
+- `0a8608b` — `formula_regions` в `pdf_pipeline.rs`: кластеризация math-якорей с учётом baseline (доли/индексы),
+  inline-ограждение по прозе, лимиты 64 символа/65% ширины, слияние соседних кластеров, прикрепление номера
+  `(4.x)`; рендер 200 dpi в image-блок, символы исключаются из flow/фона. В `chars.rs` исправлен `rotated`:
+  SymbolMT имеет synthetic italic shear `[12,0,4,12]`, старый тест по `c != 0` ошибочно считал Greek-символы
+  повёрнутыми; теперь проверяется угол baseline (`b` vs `hypot(a,b)`). Проверено: `aerodynamics04.pdf` —
+  формулы 4.3–4.7 точные image-блоки (дроби/корни/индексы читаемы), фон стр. 2 без блобов (opaque pixels
+  21674→544), проза на месте; Word-COM flow визуально сохраняет формулы, но output 11 стр. вместо 10 и
+  номера/поток текста отличаются — остаток зафиксирован.
+- `14a17ed` — OCR-ориентация: `plan.pdf` на самом деле upright, но line-classifier PP-OCR ошибочно считал
+  длинные кириллические строки перевёрнутыми и переворачивал страницу целиком; per-line retry давал мусор
+  (`«ии^ddo`, `иинәтноd...`). Теперь ориентация страницы выбирается сравнением recognition quality
+  (confidence × `text_plausibility`) upright vs 180° на 5 боксах; классификатор — только fallback при нулевой
+  уверенности. Для строк добавлены `text_plausibility`/`choose_line_candidate`/`candidate_quality`.
+  Проверено: `plan.pdf` парсится без мусорных токенов, нужные фразы на стр. 2–3 на месте.
+- `017148e` — таблицы сканов: `vertical_rule_present` ищет линию локально в полосе строки (окно до 25%
+  высоты полосы, ограничено 35% зазора до соседней колонки), `horizontal_rule_span` шире по ширине; синтетический
+  regression `skewed_grid_keeps_four_columns_in_build_table` падал до фикса, проходит после; merged-cell тест
+  сохранён. `plan.pdf` стр. 4–6: 4 колонки, шапки и пункты 1–18 в правильных колонках; остатки — мелкие OCR-
+  артефакты `|`/`[` у границ ячеек и латинская `D` в «Директор».
+- Проверка: внешний `CARGO_TARGET_DIR=%TEMP%\opencode\unidoc-target` (встроенный `target/` в Yandex.Disk
+  ловит sync-конфликты и раздут до ~15 ГБ!), `cargo test --workspace --locked` с установленными моделями —
+  exit 0, `cargo fmt --check`, `cargo clippy --workspace --locked -- -D warnings` чистые.
+  `benchmarks/quality_cases.py` на `aerodynamics04.pdf`, `plan.pdf`, `Mir_Arktici_V-2.pdf` — все OK;
+  Mir: `auto` → `unidoc`, 370 стр., >650k символов, >100 таблиц; выборка первых 6 стр. через Word-COM аудит —
+  0 missing/extra слов (визуально близко, отличается вертикальный шаг).
+- Регрессия: UniDoc flow для arctic — 76 стр., 3 таблицы; `document_1` — 2 стр., 2 таблицы; `Protokol_BD` —
+  6 стр., 5 таблиц (UniDoc OCR ~39 с, 7627 символов; ранее был плохой результат — стало лучше, но скорость/качество
+  ещё не идеальны); `quarterly-review` — 3 стр., 2 таблицы. `benchmarks/docx_audit.py`/`quality_cases.py`
+  требуют env `UNIDOC_ENGINE_BIN`, `PDFIUM_PATH`, `ORT_DYLIB_PATH`, `UNIDOC_MODELS_DIR`.
+- Тесты PdfToAll: **234 passed, 5 skipped** (`pdf` full; 3 новых opt-in real-file качества пропущены без
+  `PDFTOALL_QUALITY_REAL=1`, 2 старых skip), `ruff check src tests packaging benchmarks` чистый,
+  `node --check` всех web-файлов чистый, `version.py --check` → 0.1.36. Новые: `tests/test_ui_single_engine.py`,
+  `tests/test_quality_cases.py`, `benchmarks/quality_cases.py`.
+
+**Что осталось/известные остатки:** live-проверка автоустановки UniDoc из UI на чистой Windows (статический
+тест + API-тесты есть); `aerodynamics04` flow — 11 стр. вместо 10 и неидеальный линейный поток вокруг формул
+(формулы как image-блоки не редактируются); `plan.pdf` — мелкие OCR-артефакты в ячейках; `Protokol_BD` UniDoc
+OCR ещё медленный; docling/marker упоминания остались в исторических бенчмарк-данных/старых отчётах; подпись
+сборок/macOS/arm64 не сделаны. Документация README/README.en/desktop/README обновлена под единый движок и
+автоустановку.
+
 Обновлено 25.12.2026 (v0.1.36, engine pack 1.0.13): релиз опубликован — PdfToAll **0.1.36**
 (тег `v0.1.36`: `.deb` 63 705 614 Б, `.rpm` 63 803 469 Б, `.tar.gz` 62 504 706 Б, windows zip
 47 249 212 Б, NSIS 48 930 906 Б, MSI 50 163 712 Б, `SHA256SUMS.txt`), release workflow

@@ -9,13 +9,12 @@
 
 - drag & drop PDF и изображений (PNG, JPEG, WebP, BMP, TIFF, GIF) в окно и выбор нескольких файлов/каталога (пакетный режим);
 - очередь файлов с прогрессом, стадией, отменой и повтором;
-- выбор форматов (DOCX / PPTX / XLSX) и движка (`native`, `auto`, `docling`, `marker`; по умолчанию `auto`);
-- установка **engine pack** кнопкой в сайдбаре: пакет с `docling` + `marker` + моделями скачивается в
-  `%LOCALAPPDATA%\PdfToAll\engines\pack`, после чего API перезапускается на встроенном Python пакета; модели
-  работают офлайн. Lite-установщик (~48 МБ) остаётся лёгким;
-- недоступные движки отключаются в списке; `auto` для сканов и изображений требует engine pack (распознаёт
-  текст в редактируемый), а без него показывает ошибку с кнопкой установки; `native` вставляет скан/изображение
-  картинкой без OCR;
+- выбор форматов (DOCX / PPTX / XLSX / MD) и режима DOCX (`flow`/`layout`); селектора движка и ручных
+  установок движков нет — продуктовый движок один (`UniDoc`);
+- автоматическая установка/обновление UniDoc при первом запуске: фронтенд после `/health` проверяет
+  `/unidoc-pack` и при необходимости сам вызывает `/unidoc-pack/install` (HTTPS, закреплённый SHA-256,
+  `%LOCALAPPDATA%\PdfToAll\unidoc`); во время загрузки показывается компактный статус, при ошибке — кнопка
+  «Повторить»; после установки всё работает офлайн;
 - предпросмотр исходного PDF (pdf.js) или изображения (тег `img` с размерами) и результата:
   - DOCX — собственный layout-рендерер (`desktop/web/layout-preview.js`) для точной вёрстки (VML-текстовые поля,
     плавающие таблицы, привязанные картинки, включая image-only документы), с откатом на `docx-preview` для потокового режима,
@@ -26,20 +25,20 @@
   - Markdown — собственный офлайн-рендерер (`markdown-preview.js`): заголовки, списки, inline-форматирование,
     HTML/pipe-таблицы, изображения data URI и разрывы страниц;
 - сохранение файлов через нативный диалог Windows (Rust-команда `save_file`, `rfd`) и скачивание в браузерном режиме;
-- настройки API URL, движка и форматов сохраняются в `localStorage`.
+- настройки API URL, режима DOCX и форматов сохраняются в `localStorage`.
 
 ## Требования
 
 - Windows 10/11 с WebView2 Runtime (в Windows 11 встроен);
-- Локальный API-sidecar (`pdftoall-api.exe`) уже внутри установщика: приложение само запускает его на
-  `127.0.0.1:8765` при старте (если порт свободен) и завершает при выходе. Если установлен **engine pack**
-  (`%LOCALAPPDATA%\PdfToAll\engines\pack`), вместо него запускается встроенный `python.exe -m pdftoall serve`
-  с окружением `docling`/`marker`. Внешний API (`pdftoall serve --port 8765` или
+- Локальный API-sidecar (`pdftoall-api.exe`) уже внутри установщика: приложение всегда запускает его на
+  `127.0.0.1:8765` при старте (если порт свободен) и завершает при выходе; legacy-каталог
+  `%LOCALAPPDATA%\PdfToAll\engines` удаляется best-effort. Внешний API (`pdftoall serve --port 8765` или
   `uvicorn pdftoall.api:app --host 127.0.0.1 --port 8765`) тоже поддерживается — если он уже слушает порт,
-  sidecar/engine pack не запускаются;
-- для установки engine pack нужен интернет (ZIP ~1.2 ГБ, модели уже внутри; после установки всё офлайн);
+  sidecar не запускается;
+- для первого запуска нужен интернет только для автоматического скачивания UniDoc-пакета (~41 МБ, SHA-256
+  закреплён); после установки всё офлайн. Python-процесс (`python`/`pdftoall-api`) — это API и рендереры;
+  Rust-UniDoc запускается отдельным бинарником и парсит PDF/сканы/изображения в JSON;
 - для сборки из исходников: Python-зависимости API (`pip install -e ".[api]"`) + PyInstaller для sidecar;
-  для engine pack — окружение с `pip install -e ".[api,docling,marker]"` и скачанными моделями;
 - для сборки: Node.js 20+ и Rust (MSVC Build Tools на Windows или GNU-тулчейн + MinGW WinLibs).
   Проверено на Rust 1.100.1 `x86_64-pc-windows-gnu` + WinLibs 16.2.0 (POSIX/UCRT).
 
@@ -57,22 +56,14 @@ npm run build                    # release + NSIS + MSI установщики �
 Для `tauri dev` без установщика можно либо собрать sidecar скриптом выше (будет скопирован в `target/debug`),
 либо запустить API отдельно.
 
-Сборка OCR engine pack (ZIP для кнопки «Установить движки OCR» в приложении):
+## UniDoc-пакет
 
-```powershell
-$py = "$env:USERPROFILE\.venvs\pdftoall\Scripts\python.exe"   # venv с .[api,docling,marker] и моделями
-& $py packaging/build_engine_pack.py --version 1.0.0
-# -> dist/engine-pack/pdftoall-engines-1.0.0-windows-x64.zip (+ .sha256)
-```
-
-ZIP содержит embeddable Python 3.12, пакеты `site-packages` (docling/marker/easyocr/torch и зависимости),
-модели HuggingFace/EasyOCR и лицензии. Приложение берёт URL из константы `ENGINE_PACK_URL` в
-`desktop/src-tauri/src/main.rs` (можно переопределить переменной `PDFTOALL_ENGINE_PACK_URL` при тестах).
-
-Надёжный способ собрать и приложить пакет к существующему релизу — workflow GitHub Actions **engine-pack**
-(`.github/workflows/engine-pack.yml`, ручной запуск): он создаёт чистую venv, прогревает кэши моделей
-(`packaging/warm_engine_pack_models.py`) и загружает ZIP + `.sha256` в Release. Локальная сборка занимает
-~8 минут, а загрузка 1,26 ГБ с медленного VPN может идти часами.
+UniDoc-пакет (~41 МБ: `unidoc-engine.exe`, ORT/PDFium DLL, ONNX-модели) устанавливается автоматически из
+десктоп-приложения в `%LOCALAPPDATA%\PdfToAll\unidoc` (или `PDFTOALL_UNIDOC_DIR`). За проверку/скачивание
+отвечает `src/pdftoall/unidoc_pack.py` и API `/unidoc-pack` (GET статус, POST install, DELETE удалить);
+URL и SHA-256 версии закреплены в `unidoc_pack.py` (`PDFTOALL_UNIDOC_PACK_URL`/`SHA256` — override для
+тестов/dev). После установки backend перезапускать не нужно: путь к бинарнику проверяется при каждом парсинге.
+NSIS-uninstaller очищает `unidoc` и legacy `engines` через `desktop/src-tauri/installer-hooks.nsh`.
 
 ## Если API недоступен на чистом ПК
 
@@ -124,9 +115,8 @@ pdf.js (Apache-2.0), docx-preview (Apache-2.0), JSZip (MIT/GPLv3), SheetJS (`xls
   (fallback-список — первые 40 слайдов).
 - `save_file` передаёт файл через base64 (достаточно для офисных документов; для очень больших файлов позже
   стоит перейти на Tauri IPC `Response`/потоковую запись).
-- Lite-установщик несёт только `native`; `docling`/`marker` ставятся отдельным engine pack (Windows x64,
-  ~1.2 ГБ) из GitHub Release. Если пакет не установлен, `auto` на скане вернёт понятную ошибку «no OCR engine
-  is installed», а явный `native` на скане вставит страницы как изображения.
-- Кнопка **«Удалить движки OCR»** в блоке engine pack удаляет пакет (~2 ГБ) и перезапускает API на `native`;
-  NSIS-uninstaller также очищает `%LOCALAPPDATA%\PdfToAll\engines` и `%LOCALAPPDATA%\PdfToAll\unidoc`
-  (пакет UniDoc) через хук `desktop/src-tauri/installer-hooks.nsh`.
+- Установщик несёт Python API-sidecar; UniDoc-пакет (~41 МБ) скачивается автоматически при первом запуске.
+  Если пакет ещё не установлен или сеть недоступна, `auto` возвращает понятную ошибку про UniDoc и предлагает
+  повторить установку; явный `native` (только через CLI/API, не UI) вставит скан/изображение как картинку без OCR.
+- NSIS-uninstaller очищает `%LOCALAPPDATA%\PdfToAll\unidoc` и legacy `%LOCALAPPDATA%\PdfToAll\engines`
+  через хук `desktop/src-tauri/installer-hooks.nsh`.

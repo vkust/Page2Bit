@@ -12,6 +12,17 @@ cloud-only (Smallpdf, iLovePDF, ConvertAPI) — and cloud means your contracts, 
 financial statements leave your laptop. Even the strongest open-source PDF app, Stirling-PDF, is a
 server product: your document still travels.
 
+**Single engine (27.12.2026):** product parsing/OCR now uses only our Rust **UniDoc** engine
+(`unidoc-engine`, `pdftoall-document/1` JSON). Third-party `docling`/`marker` and the engine pack were
+removed; `auto` always selects UniDoc. The desktop app checks and downloads the UniDoc package (~41 MB,
+pinned SHA-256) on first launch into `%LOCALAPPDATA%\PdfToAll\unidoc`; the UI keeps only files,
+formats, DOCX mode and preview (bootstrap shows only during download/error). Python (`python`/`pdftoall-api`)
+is the local API, jobs and DOCX/XLSX/PPTX/MD renderers; Rust UniDoc only parses PDFs/scans/images into JSON.
+The current branch also fixes vector background blobs and exact formula blocks (`aerodynamics04.pdf`),
+page-orientation/table-skew OCR (`plan.pdf`) and large multi-column routing (`Mir_Arktici_V-2.pdf`).
+Design/plan: `docs/superpowers/specs/2026-12-27-single-engine-quality-design.md`,
+`docs/superpowers/plans/2026-12-27-*.md`.
+
 **Status:** v0.1.36 — DOCX defaults to layout-faithful output driven by PDF coordinates, while the editable
 flow mode (`--docx-mode flow`) anchors lines to the source baseline and leading. Version 0.1.36 uses real
 PDF word x-positions in flow DOCX: uneven justification gaps, compressed spaces and nested indents are
@@ -21,8 +32,7 @@ horizontal rules (e.g. the imprint lines on page 2) become native paragraph bord
 Flow/layout preview classification is fixed (flow DOCX with VML furniture falls back to docx-preview), and
 `benchmarks/docx_audit.py` adds a Word-COM/pixel audit. Inputs include
 images (PNG, JPEG, WebP, BMP, TIFF, GIF): each image becomes an A4 page (landscape/portrait by orientation);
-native embeds the original picture in DOCX/PPTX/XLSX “Документ”, while marker/docling OCR its text when the
-engine pack is installed; multipage TIFF produces several pages. Markdown (`.md`) output is supported with
+native embeds the original picture in DOCX/PPTX/XLSX “Документ”, while UniDoc OCRs its text; multipage TIFF produces several pages. Markdown (`.md`) output is supported with
 structure and formatting preserved: headings, paragraphs, bullet/ordered/lettered lists, inline formatting
 (bold, italic, underline, colour, monospace code), tables (GFM pipe tables for simple grids and HTML tables
 with rowspan/colspan, fills, column widths and alignment for complex ones), embedded images (data URIs in one
@@ -41,8 +51,7 @@ are fixed. Formatting detection is improved: paragraphs with first-line indents 
 bold/italic runs, semantic heading levels (chapters/subsections), lettered and numbered lists with restarted
 numbering, dot-leader TOCs, rotated table headers (vertical text in DOCX/XLSX and their previews), filtering of
 white background rectangles (phantom tables/images), and keeping text over background shape layers. Neural
-adapters (docling, marker) preserve geometry, headings, lists and tables; docling uses EasyOCR
-for Russian/English, and `--engine auto` routes via `detect()` (also `unidoc` when the UniDoc package is installed). The CLI supports batch mode
+UniDoc is the only product parser/OCR engine; `auto` always selects it (`native` stays as a hidden diagnostic/test parser). The CLI supports batch mode
 (files/directories) and `pdftoall serve` (the local API is included in Windows/Linux builds); the API has
 background jobs with progress and cancellation. Tauri 2 desktop shell (`desktop/`): drag & drop, batch queue,
 PDF/image/DOCX/XLSX/PPTX preview (layout-DOCX, XLSX and PPTX use custom offline renderers), NSIS and MSI installers; the API
@@ -59,7 +68,7 @@ pdftoall convert report.pdf -o out/            # -> report.docx, report.pptx, re
 pdftoall convert report.pdf -f md -o out/      # Markdown only (report.md)
 pdftoall convert photo.png scan.jpg -o out/    # images: DOCX/PPTX/XLSX/MD with the picture
 pdftoall convert report.pdf --docx-mode flow -o out/  # linear editable DOCX with Word styles
-pdftoall convert scan.pdf -e auto -o out/      # auto: digital PDF → UniDoc (if installed) or native; columns → docling; scans → marker/UniDoc
+pdftoall convert scan.pdf -e auto -o out/      # auto always selects UniDoc (digital PDF, scan, image)
 pdftoall convert a.pdf b.pdf folder/ -o out/ --progress  # batch mode (directories recursively)
 pdftoall serve --port 8765                     # local API for the desktop shell
 pdftoall info report.pdf                       # scanned? how many tables? which engine?
@@ -91,8 +100,7 @@ Builds are not code-signed yet: expect a SmartScreen prompt and an rpm GPG warni
 Checksums are published as `SHA256SUMS.txt` next to the files.
 
 Size: Linux packages `~62–63 MB`, Windows zip `~47 MB`, desktop installers (with API sidecar) NSIS `~48.5 MB` / MSI `~49.7 MB`.
-Includes the native engine (pdfplumber), local API (`pdftoall serve`), `THIRD_PARTY_LICENSES.txt` and `LICENSE`;
-docling/marker are installed separately and are not part of the package.
+Includes the local API (`pdftoall serve`), renderers, `THIRD_PARTY_LICENSES.txt` and `LICENSE`; the desktop app downloads the UniDoc package (~41 MB) automatically on first launch.
 
 ## What it actually does
 
@@ -106,42 +114,34 @@ docling/marker are installed separately and are not part of the package.
 **Image inputs:** PNG, JPEG, WebP, BMP, TIFF (including multipage) and GIF. Native keeps the original
 PNG/JPEG bytes and embeds the picture in DOCX (layout/flow) and PPTX centred on an A4 page (landscape for wide
 images, portrait for tall ones), as well as in XLSX “Документ”; EXIF rotation is applied. With `engine=auto`
-the image is OCR'd by marker/UniDoc/docling (in that order, when installed) and the text becomes editable
-(this needs the installed engine pack or the UniDoc package; without OCR engines auto returns a clear error
-prompting to install them instead of silently embedding a picture). `auto` never downloads or installs
-anything itself. Explicit `native` embeds the picture without OCR. For marker/docling the image is
-temporarily wrapped in a PDF; UniDoc parses the original image file directly.
+UniDoc parses the original image file directly and makes the text editable; if UniDoc is not installed, auto
+returns a clear error (the desktop app downloads it automatically). Explicit `native` embeds the picture
+without OCR.
 
-Raster images are extracted by native and docling (marker gets them attached from the digital PDF), and
-native also renders clusters of vector graphics (charts, diagrams) to PNG; vector rules/fills are rendered
-into a transparent background layer. All are placed into DOCX/PPTX (XLSX gets an index note).
-Layout limitations: for scans without a text layer docling/marker do not expose the PDF font name or size,
-so the family falls back to Arial and the size is estimated from the bbox; rotated vertical text is not
-rotated in Word yet; docling/marker may miss headings/headers/footers or report approximate bboxes; use
-`--docx-mode flow` when free reflow matters. Details and measurements: `docs/layout_fidelity.md`. The
-experimental LibreOffice bridge (`--libreoffice`) remains the option when editability can be traded for
-maximum PDF fidelity, see `docs/libreoffice.md`.
+UniDoc extracts raster images and renders vector graphic clusters; display formulas in digital PDFs are
+preserved as exact image blocks (fractions, radicals, scripts), and vector lines/fills are drawn as thin
+exact background strokes. Everything is placed in DOCX/PPTX (XLSX gets a note in the index). Layout
+limitations: scans use a fallback font (Arial) and bbox-estimated size; occasional OCR artifacts `|`/`[`
+at cell borders remain; an inline formula wrapped onto its own line may become a small image block; use
+`--docx-mode flow` for free reflow. See `docs/layout_fidelity.md` and
+`docs/superpowers/specs/2026-12-27-single-engine-quality-design.md`. The experimental LibreOffice bridge
+(`--libreoffice`) remains a close-to-PDF path at the cost of editability, see `docs/libreoffice.md`.
 
 ## Architecture
 
 ```
-PDF ──▶ Engine ────▶ Document model ────▶ Renderers ────▶ .docx / .pptx / .xlsx
-        (native |    (Page, Block,      (python-docx,
-         docling |    Table; MIT-clean)   python-pptx,
-         marker)                          openpyxl)
+PDF/image ──▶ UniDoc (Rust) ──▶ pdftoall-document/1 JSON ──▶ Document ──▶ Renderers (Python) ──▶ .docx/.pptx/.xlsx/.md
 ```
 
-The model is the product's contract: any engine that produces `Document` automatically gets all three
-renderers, and any new renderer works with every engine. Engines are swappable per file — a clean
-born-digital PDF goes through the native path in milliseconds, a scanned contract goes through
-docling/marker OCR.
+The model is the product's contract; renderers consume `Document` identically for digital PDFs, scans and
+images. UniDoc is the only product parser/OCR engine; `native` (pdfplumber) stays a hidden diagnostic/test parser.
 
 ```
 src/pdftoall/
   model.py        Document/Page/Block/Table — the intermediate representation
   ingest.py       native engine: pdfplumber -> model (lines, blocks, headings, bullets, tables)
   image_input.py  PNG/JPEG/WebP/BMP/TIFF/GIF -> native image pages or temporary PDF for OCR/LibreOffice
-  engines.py      registry + docling/marker adapters + LibreOffice detection
+  engines.py      registry (diagnostic native + UniDoc), UniDoc JSON adapter and auto-install helpers
   convert.py      one-call facade + LibreOffice fallback path
   render/         docx.py (layout + flow), docx_layout.py, pptx.py, xlsx.py, markdown.py
   api.py          local FastAPI service (127.0.0.1) — the bridge for a Tauri/Electron UI
@@ -152,11 +152,9 @@ src/pdftoall/
 
 | Engine | Install | License | Use when |
 |---|---|---|---|
-| native | included | MIT | born-digital PDFs, simple layout, speed matters |
-| docling | `.[docling]` | MIT | multi-column, complex tables, OCR (EasyOCR, default languages `ru,en`; override with `PDFTOALL_OCR_LANG`) |
-| marker | `.[marker]` | Apache-2.0 code / OpenRAIL-M weights | degraded scans, highest accuracy; runs on CPU |
-| unidoc | standalone `unidoc-engine` binary + ONNX models (UniDoc package from the shell/API) | MIT | **experimental**: digital PDFs, scans and images; not part of the engine pack; participates in `auto` when the package/binary is installed — see `docs/unidoc.md` |
-| `--engine auto` | — | — | `detect()`: simple digital PDF → UniDoc (if installed) or native; dominant merged-table form → native; 2+ columns → docling/marker/UniDoc; scan/image → marker/UniDoc/docling (no auto-downloads) |
+| **UniDoc (Rust)** | desktop app downloads ~41 MB automatically (pinned SHA-256); CLI uses `UNIDOC_ENGINE_BIN` + models | MIT | **only product engine**: digital PDFs, multi-column documents, scans, images, tables, background/formulas; `auto` always selects it |
+| native (pdfplumber) | included in the Python package | MIT | hidden diagnostics/unit tests; explicit `--engine native`, not selectable in the UI |
+| `--engine auto` | — | — | always UniDoc; missing binary gives a clear `EngineError` with install guidance |
 | LibreOffice | LibreOffice (`soffice`) and/or apt + unoserver | MPL-2.0 | **experimental** (own CI job): layout-preserving path, `--libreoffice` — see `docs/libreoffice.md` |
 
 Deliberately **not** used: PyMuPDF (AGPL-3.0) — see `docs/licensing.md` before adding it.
@@ -183,22 +181,16 @@ Cancellation is cooperative — checked between parse/render stages and between 
 
 ![PdfToAll Desktop](docs/desktop.png)
 
-`desktop/` contains a Tauri 2 window with a static offline frontend (`desktop/web`): PDF/image drag & drop, batch queue,
-format/engine selection, progress/cancel via `/jobs`, source PDF preview (pdf.js) or source image preview and result preview
-(DOCX — custom layout renderer for exact positioning and docx-preview for flow mode, XLSX — custom OOXML style
-renderer with SheetJS fallback and embedded drawing images, PPTX — custom offline slide renderer with text, pictures and tables, text list
-as fallback, Markdown — custom offline `markdown-preview.js` renderer), saving via the native Windows dialog.
-The `md` format is included in CLI/API default formats and in the shell format toggles.
-The lightweight installer (~48 MB) bundles only `native`; for scans/OCR the sidebar has an **engine pack** install
-button (`docling` + `marker` + models, ~1.2 GB, one-time internet download): the pack is extracted to
-`%LOCALAPPDATA%\PdfToAll\engines\pack`, the API restarts with the pack's embedded Python and works offline afterwards.
-A separate **UniDoc package** (~41 MB, see `docs/unidoc.md`) can be installed from the sidebar too.
-A "Remove OCR engines" button frees ~2 GB and switches the API back to `native`; the NSIS uninstaller also removes
-`engines` and `unidoc`. `auto` is the default: simple digital PDF → `unidoc` (if the UniDoc package is installed)
-or `native`; dominant merged-table forms → `native`; multi-column PDFs → `docling` → `marker` → `unidoc` → `native`;
-scans and images → `marker` → `unidoc` → `docling`. Without any installed OCR engine `auto` shows a clear error
-with an install button; `auto` never downloads anything itself. Explicit `native` embeds scans/images as pictures
-without OCR.
+`desktop/` contains a Tauri 2 window with a static offline frontend (`desktop/web`): PDF/image drag & drop,
+batch queue, format and DOCX-mode selection, progress/cancel via `/jobs`, source PDF/image preview (pdf.js)
+and result preview (DOCX layout renderer + docx-preview for flow, XLSX OOXML style renderer with SheetJS
+fallback, visual PPTX slide renderer, offline `markdown-preview.js`), saving via the native Windows dialog.
+There is no engine selector and no manual engine-install buttons.
+The installer (~48 MB) bundles the Python API sidecar; on first launch the app checks
+`%LOCALAPPDATA%\PdfToAll\unidoc` and automatically downloads/updates the UniDoc package (~41 MB, pinned
+SHA-256) with a small status message; on network failure a Retry button appears. Everything works offline
+afterwards; the NSIS uninstaller removes `unidoc` and the legacy `engines` folder. `auto` and the UI always
+use UniDoc; `native` remains an explicit CLI/API diagnostic only.
 
 ```bash
 cd desktop
@@ -246,12 +238,10 @@ Measured on this repo's test machine (`docs/footprint.md` has the breakdown):
 - code, tests and vendored UI libraries (pdf.js/docx-preview/SheetJS): **~10 MB**
 - `pip install -e .[dev]`: **172 MB** (venv, incl. FastAPI)
 - LibreOffice bridge: **186 MB download / ~765 MB installed**
-- + docling: **~2 GB** (torch 539 MB + models 530 MB)
-- + marker: **~3–4 GB**
+- UniDoc package (auto-downloaded): **~41 MB** (plus models inside the package)
 - desktop shell (Tauri + Rust toolchain): **~2.5 GB** build-only
 
-Shipping a desktop build: budget **~1.5 GB installer** with the LibreOffice bridge, **~2.5–3 GB** with
-docling bundled, **~150 MB** for the native-only build.
+Shipping a desktop build: the core installer is ~48 MB; UniDoc (~41 MB) is downloaded on first launch. The optional LibreOffice bridge needs its own files (~1.5 GB).
 
 ## Roadmap
 
