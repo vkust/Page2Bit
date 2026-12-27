@@ -339,5 +339,3 @@ def test_flow_renders_inline_styled_runs(tmp_path):
     p = next(p for p in d.paragraphs if "Председатель" in p.text)
     assert p.runs[0].bold and p.runs[0].italic
     assert not p.runs[-1].bold and not p.runs[-1].italic
-
-
