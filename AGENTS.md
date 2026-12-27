@@ -88,22 +88,41 @@ PdfToAll. Читай целиком перед первой правкой: зд
   `node --check` всех web-файлов чистый, `version.py --check` → 0.1.37. Новые: `tests/test_ui_single_engine.py`,
   `tests/test_quality_cases.py`, `benchmarks/quality_cases.py`. Opt-in real quality tests с
   `PDFTOALL_QUALITY_REAL=1` — **6 passed**.
-- **Live-проверка автоустановки из UI (27.12.2026):** чистый `PDFTOALL_UNIDOC_DIR` (в `%TEMP%`), без
-  `UNIDOC_*` env, dev backend `python -m pdftoall serve --port 8877` + статика `desktop/web` на 8878 +
-  Edge headless по CDP с чистым профилем: `/unidoc-pack` → `installed=false, install_available=true,
-  expected_version=0.2.3`; UI показал bootstrap, реально скачал GitHub-ассет 0.2.3 и установил за ~9 с
-  (20:27:56→20:28:07), показал тост «Движок распознавания UniDoc v0.2.3 готов», bootstrap скрылся;
-  `/health` `unidoc: false→true`; загрузка `samples/quarterly-review.pdf` через UI дала вкладки DOCX/XLSX/MD
-  без ошибок (лог `%TEMP%\opencode\live-unidoc-ui.log`, скрипт `%TEMP%\opencode\live_unidoc_ui_test.py`).
-  Не проверено: свежая установка нового NSIS 0.1.37 на чистую Windows; старое установленное приложение
-  0.1.36 остаётся с pinned 0.2.2 до переустановки.
+- **Live-проверка автоустановки из UI (27.12.2026):**
+  - dev backend `python -m pdftoall serve --port 8877` + статика `desktop/web` на 8878 + Edge headless по CDP
+    с чистым профилем и чистым `PDFTOALL_UNIDOC_DIR` (без `UNIDOC_*` env): `/unidoc-pack` →
+    `installed=false, install_available=true, expected_version=0.2.3`; UI показал bootstrap, реально скачал
+    GitHub-ассет 0.2.3 и установил за ~9 с (20:27:56→20:28:07), показал тост «Движок распознавания UniDoc
+    v0.2.3 готов», bootstrap скрылся; `/health` `unidoc: false→true`; загрузка `samples/quarterly-review.pdf`
+    через UI дала вкладки DOCX/XLSX/MD без ошибок (лог `%TEMP%\opencode\live-unidoc-ui.log`, скрипт
+    `%TEMP%\opencode\live_unidoc_ui_test.py`).
+  - установленный **NSIS 0.1.37** (SHA-256 `daa04fb39055686cc1a7100802f809c84f12aae2161e2af4509aa6ebfa9c1e53`,
+    тихая установка `/S`, версия exe 0.1.37): запуск с чистым `PDFTOALL_UNIDOC_DIR=%TEMP%\opencode\installed-unidoc-clean`
+    и `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9223`; при старте удалён legacy
+    `%LOCALAPPDATA%\PdfToAll\engines`, поднялся native sidecar (`api.log`), `/health` `0.1.37/unidoc:false`;
+    UI сам вызвал `POST /unidoc-pack/install`, скачал и установил реальный UniDoc 0.2.3 в чистый temp-каталог
+    (`/unidoc-pack` `installed=true, version=0.2.3, path=...\installed-unidoc-clean`), `/health` →
+    `unidoc:true`; через WebView2 CDP загружен `samples/quarterly-review.pdf` и выполнен UI-запуск —
+    вкладки DOCX/XLSX/PPTX/MD, `itemText=true`, ошибок нет. Приложение закрыто, порты 8765/9223 освобождены,
+    временный каталог удалён. Не проверено: установка на отдельную чистую Windows-машину (только эта машина);
+    реальный `%LOCALAPPDATA%\PdfToAll\unidoc` остался 0.2.2 от старой 0.1.36 и обновится при обычном запуске.
 
 **Что осталось/известные остатки:** `aerodynamics04` flow — 11 стр. вместо 10 и неидеальный линейный поток
 вокруг формул (формулы как image-блоки не редактируются); `plan.pdf` — мелкие OCR-артефакты `|`/`[` и
 латинская `D`/`i` в ячейках (`Дiректор`); `Protokol_BD` UniDoc OCR ещё медленный; docling/marker упоминания
-остались в исторических бенчмарк-данных/старых отчётах; подпись сборок/macOS/arm64 не сделаны; live-проверка
-нового установщика на чистой Windows — не выполнялась. Документация README/README.en/desktop/README обновлена
-под единый движок и автоустановку.
+остались в исторических бенчмарк-данных/старых отчётах; подпись сборок/macOS/arm64 не сделаны; установка
+NSIS 0.1.37 на отдельную чистую Windows-машину не выполнялась. Документация README/README.en/desktop/README
+обновлена под единый движок и автоустановку.
+
+**Релиз PdfToAll v0.1.37 (27.12.2026):** тег `v0.1.37` (после первого неудачного прогона release workflow
+`52131207703` — Linux/Windows smoke падали на `convert` с `auto` без UniDoc; исправлено `6fd1d67`: smoke
+явно передаёт `-e native` и проверяет также `md`, тег переставлен на `6fd1d67`). Release workflow
+`52131688043` успешен, CI main `52131678068` успешен (test 3.11/3.12/3.13 + libreoffice); ассеты:
+`PdfToAll_0.1.37_x64-setup.exe` 48 863 564 Б (SHA-256
+`daa04fb39055686cc1a7100802f809c84f12aae2161e2af4509aa6ebfa9c1e53`), `PdfToAll_0.1.37_x64_en-US.msi`
+50 081 792 Б, `pdftoall-0.1.37-windows-x64.zip` 47 214 253 Б, `.deb` 63 667 062 Б, `.rpm` 63 759 035 Б,
+`.tar.gz` 62 472 348 Б, `SHA256SUMS.txt` 579 Б. `version.py --check` → 0.1.37; полный `pytest` —
+**235 passed, 5 skipped** (без установленного UniDoc — 233 passed, 7 skipped), ruff/node/version чистые.
 
 Обновлено 25.12.2026 (v0.1.36, engine pack 1.0.13): релиз опубликован — PdfToAll **0.1.36**
 (тег `v0.1.36`: `.deb` 63 705 614 Б, `.rpm` 63 803 469 Б, `.tar.gz` 62 504 706 Б, windows zip
