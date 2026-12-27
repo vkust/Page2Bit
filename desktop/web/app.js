@@ -131,6 +131,9 @@ function humanizeUnidocPackError(message) {
   if (/SHA-256 is not pinned/i.test(text)) {
     return 'В сборке не закреплён SHA-256 движка UniDoc — обновите приложение или задайте PDFTOALL_UNIDOC_PACK_URL/SHA256.';
   }
+  if (/invalid UniDoc pack SHA-256/i.test(text)) {
+    return 'Некорректный SHA-256 движка UniDoc — проверьте PDFTOALL_UNIDOC_PACK_SHA256 (нужны 64 hex-символа).';
+  }
   return text;
 }
 

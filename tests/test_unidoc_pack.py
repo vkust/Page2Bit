@@ -528,12 +528,17 @@ def test_status_install_available_follows_pinned_sha(monkeypatch, tmp_path):
     monkeypatch.setattr(pack, "UNIDOC_PACK_SHA256", "")
     status = pack.unidoc_status()
     assert status["supported"] is True and status["install_available"] is False
+    assert "not pinned" in status["error"]
 
     monkeypatch.setenv("PDFTOALL_UNIDOC_PACK_SHA256", "a" * 64)
-    assert pack.unidoc_status()["install_available"] is True
+    status = pack.unidoc_status()
+    assert status["install_available"] is True
+    assert status["error"] is None
 
     monkeypatch.setenv("PDFTOALL_UNIDOC_PACK_SHA256", "not-a-sha")
-    assert pack.unidoc_status()["install_available"] is False
+    status = pack.unidoc_status()
+    assert status["install_available"] is False
+    assert "invalid UniDoc pack SHA-256" in status["error"]
 
 
 def test_nsis_uninstall_hook_removes_engine_and_unidoc_packs():

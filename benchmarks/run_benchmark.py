@@ -8,7 +8,7 @@ Metrics:
   * table recall / cell accuracy - expected tables matched to predicted tables, cells compared by coordinates;
   * time        - wall seconds for `parse()` after one warm-up call per engine.
 
-Run from repo root in the venv with docling/marker installed:
+Run from repo root in the venv with UniDoc installed (or UNIDOC_ENGINE_BIN set):
     python benchmarks/run_benchmark.py --markdown docs/benchmark.md --json benchmarks/results.json
 """
 
@@ -190,7 +190,7 @@ def run(corpus_dir: Path, engines: list[str], warmup: bool = True) -> dict:
             "platform": platform.platform(),
             "python": platform.python_version(),
             "processor": platform.processor(),
-            "versions": {name: _version(name) for name in ("pdftoall", "docling", "marker-pdf", "easyocr")},
+            "versions": {"pdftoall": _version("pdftoall")},
         },
         "warmup_seconds": warmup_seconds,
         "documents": [
@@ -284,7 +284,7 @@ def to_markdown(data: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus", default=str(ROOT / "benchmarks" / "corpus"))
-    parser.add_argument("--engines", default="native,docling,marker")
+    parser.add_argument("--engines", default="native,unidoc")
     parser.add_argument("--no-warmup", action="store_true")
     parser.add_argument("--markdown", default=str(ROOT / "docs" / "benchmark.md"))
     parser.add_argument("--json", default=str(ROOT / "benchmarks" / "results.json"))

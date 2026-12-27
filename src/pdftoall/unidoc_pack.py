@@ -91,6 +91,22 @@ def _pinned_sha_present() -> bool:
     return bool(_SHA256_RE.fullmatch(raw))
 
 
+def _pinned_sha_error() -> str | None:
+    """Explain why auto-install cannot run, mirroring `_resolve_sha256`."""
+    raw = (_env("PDFTOALL_UNIDOC_PACK_SHA256") or UNIDOC_PACK_SHA256.strip()).lower()
+    if not raw:
+        return (
+            "UniDoc pack SHA-256 is not pinned in this build; refusing to download an unverified engine. "
+            "Set PDFTOALL_UNIDOC_PACK_SHA256 to the zip SHA-256."
+        )
+    if not _SHA256_RE.fullmatch(raw):
+        return (
+            "invalid UniDoc pack SHA-256: expected 64 hexadecimal characters "
+            "(PDFTOALL_UNIDOC_PACK_SHA256)"
+        )
+    return None
+
+
 def unidoc_pack_dir() -> Path:
     override = _env("PDFTOALL_UNIDOC_DIR")
     if override:
@@ -210,11 +226,14 @@ def unidoc_status() -> dict:
     if root.exists() and not root.is_dir():
         status["error"] = f"UniDoc path is not a directory: {root}"
         return status
+    pin_error = _pinned_sha_error()
     if not root.is_dir():
+        status["error"] = pin_error
         return status
     status["version"] = _read_version(root)
     exe = root / ENGINE_FILE
     if not exe.is_file():
+        status["error"] = pin_error
         return status
     status["engine_path"] = str(exe)
     errors = _layout_errors(root, verify_hashes=False)

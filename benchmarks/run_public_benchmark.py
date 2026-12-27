@@ -8,7 +8,7 @@ digital source; those get OCR text F1/order against the source pages. For every
 document we measure pages/chars/tables/images/time, record `detect()` and
 `resolve_engine("auto")`, and optionally compare the LibreOffice bridge. A
 document's `ocr_lang` (e.g. "fr,en") is exported as PDFTOALL_OCR_LANG for the
-duration of its parse so docling EasyOCR uses the right language models.
+duration of its parse so OCR engines can use the right language models.
 
     python benchmarks/fetch_public_corpus.py
     python benchmarks/run_public_benchmark.py
@@ -359,7 +359,7 @@ def run(
             "platform": platform.platform(),
             "python": platform.python_version(),
             "versions": {
-                name: _version(name) for name in ("pdftoall", "docling", "marker-pdf", "easyocr")
+                "pdftoall": _version("pdftoall")
             },
             "engines_available": available,
         },
@@ -536,7 +536,7 @@ def to_markdown(data: dict, title: str = "Бенчмарк на публично
             )
         ),
         "# при наличии LibreOffice/unoconvert:",
-        "python benchmarks/run_public_benchmark.py --engines native,docling,marker,libreoffice",
+        "python benchmarks/run_public_benchmark.py --engines native,unidoc,libreoffice",
         "```",
         "",
     ]
@@ -585,7 +585,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", default=str(MANIFEST))
     parser.add_argument("--corpus", default=str(DEFAULT_CORPUS))
-    parser.add_argument("--engines", default="native,docling,marker")
+    parser.add_argument("--engines", default="native,unidoc")
     parser.add_argument("--ids", default="", help="comma-separated document ids to run")
     parser.add_argument("--max-pages", type=int, default=4, help="page limit per document (0 = all pages)")
     parser.add_argument("--no-warmup", action="store_true")
@@ -601,7 +601,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-order", type=float, default=0.90, help="minimum OCR order with --check")
     parser.add_argument(
         "--check-engines",
-        default="marker",
+        default="unidoc",
         help="comma-separated engines whose OCR thresholds are enforced by --check",
     )
     args = parser.parse_args(argv)
