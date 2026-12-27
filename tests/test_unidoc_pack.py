@@ -91,13 +91,13 @@ def _fake_response(payload: bytes, headers: dict[str, str] | None = None, chunk_
 
 
 def test_constants_and_default_status(monkeypatch, tmp_path):
-    assert pack.UNIDOC_PACK_VERSION == "0.2.3"
+    assert pack.UNIDOC_PACK_VERSION == "0.2.4"
     assert pack.UNIDOC_PACK_URL == (
-        "https://github.com/vkust/unidoc-engine/releases/download/v0.2.3/"
-        "unidoc-engine-0.2.3-windows-x64.zip"
+        "https://github.com/vkust/unidoc-engine/releases/download/v0.2.4/"
+        "unidoc-engine-0.2.4-windows-x64.zip"
     )
     assert pack.UNIDOC_PACK_SHA256 == (
-        "002635ec073becf294a531a9f760e78a3f2fb003bc421e5801105220853e0230"
+        "c93723b68efa133a0cbf201d797172268749d866ce6c1ab083bf79eef4d54ffc"
     )
     assert len(pack.UNIDOC_PACK_SHA256) == 64 and all(
         c in "0123456789abcdef" for c in pack.UNIDOC_PACK_SHA256
@@ -120,7 +120,7 @@ def test_constants_and_default_status(monkeypatch, tmp_path):
     assert status == {
         "installed": False,
         "version": None,
-        "expected_version": "0.2.3",
+        "expected_version": "0.2.4",
         "update_available": False,
         "path": str(tmp_path / "absent" / "unidoc"),
         "engine_path": None,
@@ -139,13 +139,13 @@ def test_install_happy_path_progress_and_status(monkeypatch, tmp_path):
     status = pack.install_unidoc_pack(progress=events.append)
 
     assert status["installed"] is True
-    assert status["version"] == "0.2.3"
-    assert status["expected_version"] == "0.2.3"
+    assert status["version"] == "0.2.4"
+    assert status["expected_version"] == "0.2.4"
     assert status["update_available"] is False
     assert status["engine_path"] == str(install_dir / ENGINE)
     assert status["error"] is None
     assert status["path"] == str(install_dir)
-    assert (install_dir / "VERSION").read_text(encoding="utf-8").strip() == "0.2.3"
+    assert (install_dir / "VERSION").read_text(encoding="utf-8").strip() == "0.2.4"
     for name in BASE_FILES:
         assert (install_dir / name).is_file(), name
     assert pack.unidoc_engine_path() == str(install_dir / ENGINE)
@@ -194,7 +194,7 @@ def test_install_sha_mismatch_keeps_existing(monkeypatch, tmp_path):
 
     assert marker.read_text(encoding="utf-8") == "old pack"
     assert not (install_dir / "new.txt").exists()
-    assert (install_dir / "VERSION").read_text(encoding="utf-8").strip() == "0.2.3"
+    assert (install_dir / "VERSION").read_text(encoding="utf-8").strip() == "0.2.4"
     assert _leftovers(install_dir.parent) == []
     assert pack.unidoc_status()["installed"] is True
 
@@ -437,7 +437,7 @@ def test_install_replaces_existing_pack_atomically_and_restores_on_failure(monke
 
     assert marker.read_text(encoding="utf-8") == "keep me"
     assert not (install_dir / "third.txt").exists()
-    assert (install_dir / "VERSION").read_text(encoding="utf-8").strip() == "0.2.3"
+    assert (install_dir / "VERSION").read_text(encoding="utf-8").strip() == "0.2.4"
     assert _leftovers(install_dir.parent) == []
 
 
