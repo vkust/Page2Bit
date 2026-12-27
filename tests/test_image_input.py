@@ -226,7 +226,7 @@ def test_broken_image_is_reported_as_input_error(tmp_path, capsys):
         detect(str(bad))
     with pytest.raises(PDFInputError, match="cannot read image"):
         convert(str(bad), str(tmp_path / "out"), ("docx",), engine="native")
-    assert main(["convert", str(bad), "-o", str(tmp_path / "out"), "-f", "docx"]) == 2
+    assert main(["convert", str(bad), "-o", str(tmp_path / "out"), "-f", "docx", "-e", "native"]) == 2
     captured = capsys.readouterr()
     assert "cannot read image" in captured.err
 

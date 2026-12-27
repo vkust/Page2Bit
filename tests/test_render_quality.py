@@ -1008,7 +1008,7 @@ def test_cli_corrupt_and_encrypted_report_error_without_traceback(tmp_path, encr
     err = capsys.readouterr().err
     assert err.startswith("error: cannot read PDF") and "Traceback" not in err
 
-    assert main(["convert", encrypted_pdf, "-o", str(tmp_path)]) == 2
+    assert main(["convert", encrypted_pdf, "-o", str(tmp_path), "-e", "native"]) == 2
     err = capsys.readouterr().err
     assert "password-protected" in err and "Traceback" not in err
 

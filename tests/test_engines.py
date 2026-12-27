@@ -51,6 +51,20 @@ def test_resolve_engine_auto_always_unidoc_when_installed(monkeypatch, fields):
     assert resolve_engine("auto", "input.pdf") == "unidoc"
 
 
+def test_resolve_engine_auto_does_not_duplicate_parse_via_detect(monkeypatch):
+    convert_mod = importlib.import_module("pdftoall.convert")
+
+    def fail_detect(src):
+        raise AssertionError("resolve_engine(auto) must not run the diagnostic native detect()")
+
+    monkeypatch.setattr(convert_mod, "detect", fail_detect)
+    _mock_available(monkeypatch, unidoc=True)
+    assert resolve_engine("auto", "large.pdf") == "unidoc"
+    _mock_available(monkeypatch, unidoc=False)
+    with pytest.raises(EngineError, match="UniDoc"):
+        resolve_engine("auto", "large.pdf")
+
+
 def test_resolve_engine_auto_requires_unidoc(monkeypatch):
     _mock_detect(monkeypatch, scanned=True)
     _mock_available(monkeypatch, unidoc=False)

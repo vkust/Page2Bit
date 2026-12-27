@@ -82,9 +82,6 @@ def resolve_engine(name: str, src: str) -> str:
         raise EngineError(f"engine '{name}' was removed; PdfToAll uses UniDoc (unidoc)")
     if name != "auto":
         return name
-    from .convert import detect  # local import: convert imports this module
-
-    detect(src)
     if available_engines().get("unidoc"):
         return "unidoc"
     raise EngineError(

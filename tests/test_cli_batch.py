@@ -74,7 +74,7 @@ def test_cli_ctrl_c_returns_130(sample_pdf, tmp_path, monkeypatch, capsys):
 def test_cli_single_file_failure_still_returns_2(tmp_path, capsys):
     bad = tmp_path / "bad.pdf"
     bad.write_bytes(b"not a pdf" * 30)
-    assert main(["convert", str(bad), "-o", str(tmp_path), "-f", "docx"]) == 2
+    assert main(["convert", str(bad), "-o", str(tmp_path), "-f", "docx", "-e", "native"]) == 2
     assert capsys.readouterr().err.startswith("error: cannot read PDF")
 
 

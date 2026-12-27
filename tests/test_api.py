@@ -117,7 +117,10 @@ def test_broken_and_encrypted_pdf_return_422(tmp_path, encrypted_pdf):
         ("bad.pdf", bad.read_bytes(), "cannot read PDF"),
         ("encrypted.pdf", open(encrypted_pdf, "rb").read(), "password-protected"),
     ):
-        for endpoint, data in (("/convert", {"formats": "docx"}), ("/detect", {})):
+        for endpoint, data in (
+            ("/convert", {"formats": "docx", "engine": "native"}),
+            ("/detect", {}),
+        ):
             r = client.post(endpoint, files={"file": (name, io.BytesIO(payload), "application/pdf")}, data=data)
             assert r.status_code == 422, (endpoint, r.status_code, r.text)
             assert fragment in r.json()["detail"]
@@ -161,7 +164,7 @@ def test_convert_cleans_temp_dirs_on_success_and_failure(sample_pdf, tmp_path):
     bad = client.post(
         "/convert",
         files={"file": ("bad.pdf", io.BytesIO(b"not a pdf" * 30), "application/pdf")},
-        data={"formats": "docx"},
+        data={"formats": "docx", "engine": "native"},
     )
     assert bad.status_code == 422
     assert _temp_dirs() - before == set()
