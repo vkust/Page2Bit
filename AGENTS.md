@@ -47,6 +47,10 @@ PdfToAll. Читай целиком перед первой правкой: зд
   (confidence × `text_plausibility`) upright vs 180° на 5 боксах; классификатор — только fallback при нулевой
   уверенности. Для строк добавлены `text_plausibility`/`choose_line_candidate`/`candidate_quality`.
   Проверено: `plan.pdf` парсится без мусорных токенов, нужные фразы на стр. 2–3 на месте.
+  Дополнительно по итогам свежего обзора (`06272b9`): inline-формулы в предложении с прозой больше не
+  поглощаются в image-блок (порог prose-heavy кластера), а переворот страницы на 180° требует ≥3
+  проверенных строк и ≥2/3 голосов (классификатор — только при ≥3 строк); `auto` больше не вызывает
+  диагностический native `detect()` и не парсит большой PDF дважды (`d90baf6`).
 - `017148e` — таблицы сканов: `vertical_rule_present` ищет линию локально в полосе строки (окно до 25%
   высоты полосы, ограничено 35% зазора до соседней колонки), `horizontal_rule_span` шире по ширине; синтетический
   regression `skewed_grid_keeps_four_columns_in_build_table` падал до фикса, проходит после; merged-cell тест
@@ -62,11 +66,12 @@ PdfToAll. Читай целиком перед первой правкой: зд
   6 стр., 5 таблиц (UniDoc OCR ~39 с, 7627 символов; ранее был плохой результат — стало лучше, но скорость/качество
   ещё не идеальны); `quarterly-review` — 3 стр., 2 таблицы. `benchmarks/docx_audit.py`/`quality_cases.py`
   требуют env `UNIDOC_ENGINE_BIN`, `PDFIUM_PATH`, `ORT_DYLIB_PATH`, `UNIDOC_MODELS_DIR`.
-- Тесты PdfToAll: **234 passed, 5 skipped** (`pdf` full; 3 новых opt-in real-file качества пропущены без
+- Тесты PdfToAll: **235 passed, 5 skipped** (`pdf` full; 3 новых opt-in real-file качества пропущены без
   `PDFTOALL_QUALITY_REAL=1`, 2 старых skip; в окружении без установленного UniDoc —
-  **232 passed, 7 skipped**, тесты API/CLI для native-путей явно передают `engine=native`), `ruff check src tests packaging benchmarks` чистый,
+  **233 passed, 7 skipped**, тесты API/CLI для native-путей явно передают `engine=native`), `ruff check src tests packaging benchmarks` чистый,
   `node --check` всех web-файлов чистый, `version.py --check` → 0.1.36. Новые: `tests/test_ui_single_engine.py`,
-  `tests/test_quality_cases.py`, `benchmarks/quality_cases.py`.
+  `tests/test_quality_cases.py`, `benchmarks/quality_cases.py`. Opt-in real quality tests с
+  `PDFTOALL_QUALITY_REAL=1` — **6 passed**.
 
 **Что осталось/известные остатки:** live-проверка автоустановки UniDoc из UI на чистой Windows (статический
 тест + API-тесты есть); `aerodynamics04` flow — 11 стр. вместо 10 и неидеальный линейный поток вокруг формул
