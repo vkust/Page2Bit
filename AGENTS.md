@@ -606,7 +606,7 @@ false. Uninstaller NSIS (`installer-hooks.nsh`, `NSIS_HOOK_PREUNINSTALL`) уда
 (FastAPI) + десктоп-оболочка на Tauri 2 (`desktop/`). Лицензия MIT, третьи стороны — см. `docs/licensing.md`.
 
 Репозиторий: https://github.com/vkust/PdfToAll (публичный). Ветка `main`, релизы по тегам `v*`.
-Текущая версия `0.1.39`; релиз v0.1.36 опубликован с `.deb` (63 705 614 Б), `.rpm` (63 803 469 Б),
+Текущая версия `0.1.40`; релиз v0.1.36 опубликован с `.deb` (63 705 614 Б), `.rpm` (63 803 469 Б),
 `.tar.gz` (62 504 706 Б), windows `.zip` (47 249 212 Б), `PdfToAll_0.1.36_x64-setup.exe` (48 930 906 Б),
 `PdfToAll_0.1.36_x64_en-US.msi` (50 163 712 Б), `SHA256SUMS.txt` (579 Б) и
 **OCR engine pack 1.0.13** (`pdftoall-engines-1.0.13-windows-x64.zip`, 1 812 667 435 Б, SHA-256
