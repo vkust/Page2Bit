@@ -133,6 +133,7 @@ def _plan_doc() -> Document:
         " осуществляет директор школы повышение эффективности управления "
         "работников, направленных должностными лицами школы"
     )
+    page1.background = _tiny_png()
     return Document(pages=[page1, page2, page3, page4, page5, page6])
 
 
@@ -155,6 +156,14 @@ def test_plan_checks_detect_columns_and_garbled_lines():
     ])
     errors = module.check_plan(collapsed)
     assert any("collapsed" in e for e in errors)
+
+    no_bg = _plan_doc()
+    no_bg.pages[0].background = None
+    assert any("decoration background" in e for e in module.check_plan(no_bg))
+
+    stray_bg = _plan_doc()
+    stray_bg.pages[1].background = _tiny_png()
+    assert any("page 2: unexpected decoration background" in e for e in module.check_plan(stray_bg))
 
 
 def test_aerodynamics_checks_formula_images_and_background_blobs(tmp_path):

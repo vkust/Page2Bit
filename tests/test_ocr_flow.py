@@ -94,6 +94,41 @@ def test_flow_table_drops_trailing_tiny_empty_row(tmp_path):
     assert len(rendered.tables[0].rows) == 1
 
 
+def test_flow_docx_anchors_ocr_decoration_background(tmp_path):
+    import io
+    import zipfile
+
+    from docx import Document as Docx
+    from PIL import Image
+
+    from pdftoall.model import Document, ImageAsset, Page
+    from pdftoall.render import render_docx
+
+    image = Image.new("RGBA", (40, 40), (0, 0, 0, 0))
+    for y in range(10, 20):
+        for x in range(10, 20):
+            image.putpixel((x, y), (40, 90, 200, 255))
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    page = Page(
+        number=1,
+        width=595.0,
+        height=842.0,
+        blocks=[Block(kind="paragraph", text="Text", bbox=(40.0, 60.0, 300.0, 80.0))],
+        background=ImageAsset(data=buffer.getvalue(), ext="png", width=40, height=40),
+    )
+    path = tmp_path / "ocr-background.docx"
+    render_docx(Document(pages=[page], engine="unidoc"), str(path), mode="flow")
+    rendered = Docx(str(path))
+    assert len(rendered.inline_shapes) == 0
+    with zipfile.ZipFile(path) as archive:
+        media = [name for name in archive.namelist() if name.startswith("word/media/")]
+    assert len(media) == 1
+    xml = rendered.element.xml
+    assert xml.count("<wp:anchor") == 1
+    assert 'behindDoc="1"' in xml
+
+
 def test_ocr_line_baseline_skips_positive_space_stretching(monkeypatch):
     from pdftoall.render import docx as docx_render
     from pdftoall.render import docx_layout

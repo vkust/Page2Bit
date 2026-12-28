@@ -205,6 +205,13 @@ def check_plan(doc: Document) -> list[str]:
     if doc.page_count < 6:
         errors.append(f"expected 6 pages, got {doc.page_count}")
         return errors
+    page1_background = doc.pages[0].background
+    if page1_background is None or not page1_background.data:
+        errors.append("page 1: scan decoration background (stamp/signatures/rules) missing")
+    for page_number in range(2, 7):
+        background = doc.pages[page_number - 1].background
+        if background is not None and background.data:
+            errors.append(f"page {page_number}: unexpected decoration background")
 
     page2_bullets = [
         block for block in doc.pages[1].blocks if block.kind == "bullet"
