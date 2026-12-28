@@ -23,7 +23,7 @@ page-orientation/table-skew OCR (`plan.pdf`) and large multi-column routing (`Mi
 Design/plan: `docs/superpowers/specs/2026-12-27-single-engine-quality-design.md`,
 `docs/superpowers/plans/2026-12-27-*.md`.
 
-**Status:** v0.1.38 — product parsing/OCR uses only UniDoc with automatic installation of the pinned UniDoc 0.2.5 (see the block above); scan OCR no longer captures blue stamps/signatures or justified line fragments, tables are cleaned and aligned, OCR font sizes are closer to the source, flow DOCX avoids letter collisions, and the footer shows the live API version; DOCX defaults to layout-faithful output driven by PDF coordinates, while the editable
+**Status:** v0.1.39 — product parsing/OCR uses only UniDoc with automatic installation of the pinned UniDoc 0.2.5 (see the block above); scan OCR no longer captures blue stamps/signatures or justified line fragments, tables are cleaned and aligned, OCR font sizes are closer to the source, flow DOCX avoids letter collisions, and the footer shows the live API version; DOCX defaults to layout-faithful output driven by PDF coordinates, while the editable
 flow mode (`--docx-mode flow`) anchors lines to the source baseline and leading. Version 0.1.36 uses real
 PDF word x-positions in flow DOCX: uneven justification gaps, compressed spaces and nested indents are
 reproduced per word, superscript/subscript shifts are preserved, blocks with variable line pitch are split
@@ -83,18 +83,18 @@ self-contained, no Python required.
 
 ```bash
 # Debian / Ubuntu
-sudo dpkg -i pdftoall_0.1.38_amd64.deb
+sudo dpkg -i pdftoall_0.1.39_amd64.deb
 
 # Fedora / RHEL / openSUSE
-sudo rpm -i pdftoall-0.1.38-1.x86_64.rpm
+sudo rpm -i pdftoall-0.1.39-1.x86_64.rpm
 
 # any Linux without a package manager
-tar -xzf pdftoall-0.1.38-linux-x86_64.tar.gz && ./pdftoall/pdftoall --version
+tar -xzf pdftoall-0.1.39-linux-x86_64.tar.gz && ./pdftoall/pdftoall --version
 ```
 
-Windows: unzip `pdftoall-0.1.38-windows-x64.zip` and run `pdftoall.exe` — no installation step (includes
-`pdftoall.exe serve` for the local API and `THIRD_PARTY_LICENSES.txt`). Desktop shell: `PdfToAll_0.1.38_x64-setup.exe`
-(NSIS) and `PdfToAll_0.1.38_x64_en-US.msi` are self-contained — the API sidecar (`pdftoall-api.exe`) is bundled and
+Windows: unzip `pdftoall-0.1.39-windows-x64.zip` and run `pdftoall.exe` — no installation step (includes
+`pdftoall.exe serve` for the local API and `THIRD_PARTY_LICENSES.txt`). Desktop shell: `PdfToAll_0.1.39_x64-setup.exe`
+(NSIS) and `PdfToAll_0.1.39_x64_en-US.msi` are self-contained — the API sidecar (`pdftoall-api.exe`) is bundled and
 started by the app when port 8765 is free; an external API (`pdftoall serve --port 8765` or
 `uvicorn pdftoall.api:app --port 8765`) is also supported.
 Builds are not code-signed yet: expect a SmartScreen prompt and an rpm GPG warning.
