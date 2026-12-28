@@ -386,3 +386,108 @@ def test_flow_pure_horizontal_background_becomes_native_paragraph_border(tmp_pat
     assert "<w:pBdr>" in xml and "<w:bottom" in xml
     assert "<wp:anchor" not in xml
     assert "<w:drawing" not in xml
+
+def test_flow_margins_fit_landscape_table_section(tmp_path):
+    body = _body_block(53.9, 365.8)
+    portrait = Page(number=1, width=419.52, height=595.32, blocks=[body])
+    heading = Block(
+        kind="paragraph",
+        text="Table heading",
+        bbox=(98.4, 66.3, 474.2, 79.6),
+        font_size=10.0,
+        font_name="Times New Roman",
+    )
+    cells = [
+        [
+            TableCell(text="H1", bbox=(39.5, 81.0, 100.0, 120.0)),
+            TableCell(text="H2", bbox=(100.0, 81.0, 535.8, 120.0)),
+        ],
+        [
+            TableCell(text="A", bbox=(39.5, 120.0, 100.0, 191.9)),
+            TableCell(text="B", bbox=(100.0, 120.0, 535.8, 191.9)),
+        ],
+    ]
+    table = Table(
+        rows=[["H1", "H2"], ["A", "B"]],
+        bbox=(39.5, 81.0, 535.8, 191.9),
+        col_edges=[39.5, 100.0, 535.8],
+        row_edges=[81.0, 120.0, 191.9],
+        cells=cells,
+    )
+    table_block = Block(
+        kind="table", table=table, bbox=(39.5, 81.0, 535.8, 191.9)
+    )
+    landscape = Page(
+        number=2,
+        width=595.32,
+        height=419.52,
+        blocks=[heading, table_block],
+    )
+    out = tmp_path / "mixed-orientation.docx"
+    render_docx(Document(pages=[portrait, landscape]), str(out), mode="flow")
+    d = DocxDocument(out)
+    assert len(d.sections) == 2
+    first, second = d.sections
+    assert abs(first.page_width.pt - 419.52) < 0.5
+    assert abs(first.left_margin.pt - 53.9) < 0.6
+    assert abs(second.page_width.pt - 595.32) < 0.5
+    assert abs(second.page_height.pt - 419.52) < 0.5
+    # The landscape section derives margins from its own table extent, not
+    # from the portrait prose margin (which squeezed a 496pt table to 438pt).
+    assert 38.5 <= second.left_margin.pt <= 40.5
+    assert 58.0 <= second.right_margin.pt <= 60.5
+    width = sum(column.width.pt for column in d.tables[0].columns)
+    assert width > 485.0, width
+
+
+def test_flow_wide_image_gets_negative_left_indent(tmp_path):
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (10, 10), (200, 30, 30)).save(buffer, format="PNG")
+    image = ImageAsset(data=buffer.getvalue(), ext="png", width=10, height=10)
+    portrait = Page(
+        number=1,
+        width=419.52,
+        height=595.32,
+        blocks=[_body_block(53.9, 365.8)],
+    )
+    wide_image = Page(
+        number=2,
+        width=419.52,
+        height=595.32,
+        blocks=[Block(kind="image", bbox=(38.5, 59.5, 382.7, 538.6), image=image)],
+    )
+    out = tmp_path / "wide-image.docx"
+    render_docx(Document(pages=[portrait, wide_image]), str(out), mode="flow")
+    d = DocxDocument(out)
+    image_paragraph = next(
+        p for p in d.paragraphs if p._p.findall(".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}drawing")
+    )
+    indent = image_paragraph.paragraph_format.left_indent.pt
+    assert -16.0 <= indent <= -14.5, indent
+
+
+def test_attach_word_positions_skips_rotated_pages(monkeypatch):
+    import pdfplumber
+
+    from pdftoall.ingest import attach_word_positions
+
+    class FakePage:
+        rotation = 270
+
+        @property
+        def chars(self):
+            raise AssertionError("rotated page chars must not be read")
+
+    class FakePdf:
+        def __enter__(self):
+            return [FakePage()]
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(pdfplumber, "open", lambda path: FakePdf())
+    doc = Document(pages=[Page(number=1, width=595.32, height=419.52, blocks=[])])
+    assert attach_word_positions(doc, "dummy.pdf") is doc
+

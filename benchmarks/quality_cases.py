@@ -188,6 +188,25 @@ def check_plan(doc: Document) -> list[str]:
     return errors
 
 
+def _cell_texts(table) -> list[str]:
+    texts: list[str] = []
+    for row in table.cells or []:
+        for cell in row or []:
+            if cell and cell.text:
+                texts.append(cell.text)
+    for row in table.rows or []:
+        texts.extend(cell for cell in row if cell)
+    return texts
+
+
+def _page_tables(page):
+    return [block.table for block in page.blocks if block.table is not None]
+
+
+def _image_blocks(page):
+    return [block for block in page.blocks if block.kind == "image" and block.image]
+
+
 def check_mir(doc: Document) -> list[str]:
     errors: list[str] = []
     if doc.page_count != 370:
@@ -195,10 +214,180 @@ def check_mir(doc: Document) -> list[str]:
     if doc.char_count < 650_000:
         errors.append(f"expected >650000 chars, got {doc.char_count}")
     table_count = len(doc.tables)
-    if table_count < 100:
-        errors.append(f"expected >=100 tables, got {table_count}")
-    return errors
+    # Logical tables after merging full-width section rows and rejecting
+    # chart grids; historical fragment splitting produced 112+ pseudo-tables.
+    if not 55 <= table_count <= 80:
+        errors.append(f"expected 55..80 logical tables, got {table_count}")
+    if doc.page_count < 370:
+        return errors
 
+    # /Rotate 270 pages must be normalized to the upright raw landscape box,
+    # not placed into the portrait display box (which shifted and clipped them).
+    for page_number in (100, 165, 166, 322, 323):
+        page = doc.pages[page_number - 1]
+        if page.width <= page.height:
+            errors.append(
+                f"page {page_number}: expected landscape canonical page, "
+                f"got {page.width:.1f}x{page.height:.1f}"
+            )
+        if abs(page.width - 595.32) > 1.5 or abs(page.height - 419.52) > 1.5:
+            errors.append(
+                f"page {page_number}: unexpected canonical size "
+                f"{page.width:.1f}x{page.height:.1f}"
+            )
+
+    page100 = doc.pages[99]
+    text100 = page_plain_text(page100)
+    for needle in ("\u0414\u0438\u043d\u0430\u043c\u0438\u043a\u0430", "\u0422\u0430\u0431\u043b\u0438\u0446\u0430 3", "354,0"):
+        if needle not in text100:
+            errors.append(f"page 100: missing {needle!r}")
+    tables100 = _page_tables(page100)
+    if len(tables100) != 2:
+        errors.append(f"page 100: expected 2 tables, got {len(tables100)}")
+    elif [table_columns(t) for t in tables100] != [13, 14]:
+        errors.append(
+            f"page 100: expected 13/14 columns, got {[table_columns(t) for t in tables100]}"
+        )
+
+    page165 = doc.pages[164]
+    tables165 = _page_tables(page165)
+    if len(tables165) != 1:
+        errors.append(f"page 165: expected 1 table, got {len(tables165)}")
+    else:
+        table = tables165[0]
+        if table_columns(table) != 15:
+            errors.append(f"page 165: expected 15 columns, got {table_columns(table)}")
+        text = "\n".join(_cell_texts(table))
+        for needle in (
+            "\u0437\u0434\u0440\u0430\u0432\u043e\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435",
+            "\u0441\u0435\u0440\u0432\u0438\u0441\u043d\u044b\u0439 \u0441\u0435\u043a\u0442\u043e\u0440",
+        ):
+            if needle not in text:
+                errors.append(f"page 165: header missing {needle!r}")
+        rotated = [
+            cell
+            for row in table.cells or []
+            for cell in row or []
+            if cell and abs(float(cell.rotation or 0.0) - 90.0) < 1.0
+        ]
+        if not any(
+            "\u0437\u0434\u0440\u0430\u0432\u043e\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435" in cell.text
+            for cell in rotated
+        ):
+            errors.append("page 165: vertical header rotation/text mismatch")
+
+    page322 = doc.pages[321]
+    tables322 = _page_tables(page322)
+    if len(tables322) != 1:
+        errors.append(f"page 322: expected 1 merged table, got {len(tables322)}")
+    else:
+        table = tables322[0]
+        if len(table.rows or []) != 10 or table_columns(table) != 13:
+            errors.append(
+                f"page 322: expected 10x13 table, got {len(table.rows or [])}x{table_columns(table)}"
+            )
+        if "\u041f\u0440\u043e\u0444\u0438\u043b\u044c I" not in "\n".join(_cell_texts(table)):
+            errors.append("page 322: missing Profile I section row")
+
+    page323 = doc.pages[322]
+    tables323 = _page_tables(page323)
+    if len(tables323) != 1:
+        errors.append(f"page 323: expected 1 merged table, got {len(tables323)}")
+    else:
+        table = tables323[0]
+        if len(table.rows or []) != 19 or table_columns(table) != 13:
+            errors.append(
+                f"page 323: expected 19x13 table, got {len(table.rows or [])}x{table_columns(table)}"
+            )
+        text = "\n".join(_cell_texts(table))
+        for needle in ("\u041f\u0440\u043e\u0444\u0438\u043b\u044c II", "\u041f\u0440\u043e\u0444\u0438\u043b\u044c V"):
+            if needle not in text:
+                errors.append(f"page 323: missing section {needle!r}")
+
+    # Full-width section rows must stay inside one logical table on these pages.
+    expected_shapes = {
+        69: (25, 11),
+        200: (13, 7),
+        207: (8, 5),
+        221: (8, 2),
+        257: (10, 2),
+        264: (14, 4),
+    }
+    for page_number, (rows, cols) in expected_shapes.items():
+        tables = _page_tables(doc.pages[page_number - 1])
+        if len(tables) != 1:
+            errors.append(f"page {page_number}: expected 1 table, got {len(tables)}")
+            continue
+        table = tables[0]
+        if len(table.rows or []) != rows or table_columns(table) != cols:
+            errors.append(
+                f"page {page_number}: expected {rows}x{cols} table, "
+                f"got {len(table.rows or [])}x{table_columns(table)}"
+            )
+    for page_number, needles in (
+        (69, ("\u0410\u043c\u0443\u0440\u0441\u043a\u0430\u044f \u043e\u0431\u043b\u0430\u0441\u0442\u044c", "\u0421\u0430\u0445\u0430\u043b\u0438\u043d\u0441\u043a\u0430\u044f \u043e\u0431\u043b\u0430\u0441\u0442\u044c")),
+        (207, ("\u0423\u0440\u043e\u0432\u0435\u043d\u044c \u0431\u044e\u0434\u0436\u0435\u0442\u0430",)),
+        (257, ("\u0420\u043e\u0441\u0430\u0442\u043e\u043c", "\u0410\u0420\u041c\u0417", "\u0422\u0412\u042d\u041b")),
+    ):
+        tables = _page_tables(doc.pages[page_number - 1])
+        if tables:
+            text = "\n".join(_cell_texts(tables[0]))
+            for needle in needles:
+                if needle not in text:
+                    errors.append(f"page {page_number}: table missing {needle!r}")
+
+    # Header background fill split into strips must still register on the cell.
+    page225_tables = _page_tables(doc.pages[224])
+    if page225_tables:
+        first = page225_tables[0].cells[0][0] if page225_tables[0].cells else None
+        if not first or (first.fill or "").upper() != "#8DB3E2":
+            errors.append(f"page 225: header fill lost ({(first.fill if first else None)!r})")
+
+    # Figure/chart pages.
+    page81 = doc.pages[80]
+    if _page_tables(page81):
+        errors.append("page 81: chart grid was extracted as a table")
+    images81 = _image_blocks(page81)
+    if len(images81) != 1:
+        errors.append(f"page 81: expected 1 chart image, got {len(images81)}")
+    elif images81[0].bbox[1] > 125.0 or images81[0].bbox[3] < 300.0:
+        errors.append(f"page 81: chart crop clips labels ({images81[0].bbox})")
+    if "1%188000000" in page_plain_text(page81):
+        errors.append("page 81: chart value labels leaked into paragraphs")
+
+    for page_number in (83, 101):
+        images = _image_blocks(doc.pages[page_number - 1])
+        if len(images) != 1:
+            errors.append(f"page {page_number}: expected 1 chart image, got {len(images)}")
+            continue
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(images[0].image.data)) as image:
+                corner = image.convert("RGB").getpixel((0, 0))
+            if not all(channel > 245 for channel in corner):
+                errors.append(
+                    f"page {page_number}: transparent chart background is not white: {corner}"
+                )
+        except Exception as exc:
+            errors.append(f"page {page_number}: image decode failed: {exc}")
+
+    if len(_image_blocks(doc.pages[83])) != 1:
+        errors.append(f"page 84: expected 1 merged chart image, got {len(_image_blocks(doc.pages[83]))}")
+
+    page170 = doc.pages[169]
+    images170 = _image_blocks(page170)
+    if len(images170) != 1:
+        errors.append(f"page 170: expected 1 in-page image, got {len(images170)}")
+    elif images170[0].bbox[1] < -0.5 or images170[0].bbox[3] > page170.height + 0.5:
+        errors.append(f"page 170: off-page image leaked ({images170[0].bbox})")
+
+    images251 = _image_blocks(doc.pages[250])
+    if len(images251) != 1:
+        errors.append(f"page 251: expected 1 chart image, got {len(images251)}")
+    elif images251[0].bbox[0] > 61.0 or images251[0].bbox[2] < 354.0:
+        errors.append(f"page 251: chart labels were not absorbed ({images251[0].bbox})")
+    return errors
 
 def run_checks(paths: dict[str, Path]) -> dict[str, list[str]]:
     results: dict[str, list[str]] = {}

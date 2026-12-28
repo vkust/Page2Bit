@@ -1927,6 +1927,14 @@ def attach_word_positions(doc: Document, path: str) -> Document:
             for index, pdf_page in enumerate(pdf.pages):
                 if index >= len(doc.pages):
                     break
+                # pdfplumber reports rotated pages in viewer/display coordinates
+                # while UniDoc normalizes a rotated page to the upright content
+                # orientation (raw box, dimensions swapped for 90/270). Mixing
+                # those coordinate spaces corrupts cell text_top_offset and word
+                # boxes with huge shifts/clipping; UniDoc's own lines/runs are
+                # already sufficient for these pages.
+                if int(getattr(pdf_page, "rotation", 0) or 0) % 360:
+                    continue
                 all_chars = list(pdf_page.chars or [])
                 if not all_chars:
                     continue

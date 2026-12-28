@@ -159,16 +159,186 @@ def _tiny_png():
     return type("Img", (), {"data": buffer.getvalue(), "width": 4, "height": 4})()
 
 
+def _shape_table(
+    rows: int,
+    cols: int,
+    *,
+    texts: dict[tuple[int, int], str] | None = None,
+    rotation: float = 0.0,
+    fill0: str = "",
+) -> Table:
+    values = [["" for _ in range(cols)] for _ in range(rows)]
+    if texts:
+        for (row, col), text in texts.items():
+            values[row][col] = text
+    cells = [
+        [TableCell(text=values[r][c]) if values[r][c] else None for c in range(cols)]
+        for r in range(rows)
+    ]
+    cells[0][0] = cells[0][0] or TableCell(text="")
+    for row in cells:
+        for cell in row:
+            if cell is not None:
+                cell.rotation = rotation
+    if fill0:
+        cells[0][0].fill = fill0
+    return Table(
+        rows=values,
+        col_edges=[float(i * 50) for i in range(cols + 1)],
+        row_edges=[float(i * 20) for i in range(rows + 1)],
+        cells=cells,
+    )
+
+
+def _table_block(rows: int, cols: int, **kwargs) -> Block:
+    table = _shape_table(rows, cols, **kwargs)
+    return Block(kind="table", bbox=[0, 0, cols * 50.0, rows * 20.0], table=table)
+
+
+def _mir_doc() -> Document:
+    pages = _base_doc(370).pages
+    # 52 filler tables + 12 target tables = 64 logical tables.
+    for index in range(52):
+        pages[index].blocks.append(_table_block(2, 2, texts={(0, 0): "a"}))
+
+    def set_page(number: int, *, width=419.52, height=595.32, blocks=None):
+        pages[number - 1] = Page(
+            number=number,
+            width=width,
+            height=height,
+            blocks=list(blocks or []),
+        )
+
+    set_page(
+        100,
+        width=595.32,
+        height=419.52,
+        blocks=[
+            Block(
+                kind="paragraph",
+                text="\u0414\u0438\u043d\u0430\u043c\u0438\u043a\u0430 \u0422\u0430\u0431\u043b\u0438\u0446\u0430 3 354,0",
+                bbox=[0, 0, 10, 10],
+            ),
+            _table_block(7, 13),
+            _table_block(11, 14),
+        ],
+    )
+    set_page(
+        165,
+        width=595.32,
+        height=419.52,
+        blocks=[
+            _table_block(
+                8,
+                15,
+                texts={
+                    (1, 12): "\u0437\u0434\u0440\u0430\u0432\u043e\u043e\u0445\u0440\u0430\u043d\u0435\u043d\u0438\u0435",
+                    (1, 14): "\u0441\u0435\u0440\u0432\u0438\u0441\u043d\u044b\u0439 \u0441\u0435\u043a\u0442\u043e\u0440",
+                },
+                rotation=90.0,
+            )
+        ],
+    )
+    set_page(166, width=595.32, height=419.52)
+    set_page(
+        322,
+        width=595.32,
+        height=419.52,
+        blocks=[
+            _table_block(
+                10,
+                13,
+                texts={(4, 0): "\u041f\u0440\u043e\u0444\u0438\u043b\u044c I"},
+            )
+        ],
+    )
+    set_page(
+        323,
+        width=595.32,
+        height=419.52,
+        blocks=[
+            _table_block(
+                19,
+                13,
+                texts={
+                    (1, 0): "\u041f\u0440\u043e\u0444\u0438\u043b\u044c II",
+                    (14, 0): "\u041f\u0440\u043e\u0444\u0438\u043b\u044c V",
+                },
+            )
+        ],
+    )
+    set_page(
+        69,
+        blocks=[
+            _table_block(
+                25,
+                11,
+                texts={
+                    (1, 0): "\u0410\u043c\u0443\u0440\u0441\u043a\u0430\u044f \u043e\u0431\u043b\u0430\u0441\u0442\u044c",
+                    (7, 0): "\u0421\u0430\u0445\u0430\u043b\u0438\u043d\u0441\u043a\u0430\u044f \u043e\u0431\u043b\u0430\u0441\u0442\u044c",
+                },
+            )
+        ],
+    )
+    set_page(200, blocks=[_table_block(13, 7)])
+    set_page(
+        207,
+        blocks=[
+            _table_block(
+                8,
+                5,
+                texts={(0, 0): "\u0423\u0440\u043e\u0432\u0435\u043d\u044c \u0431\u044e\u0434\u0436\u0435\u0442\u0430"},
+            )
+        ],
+    )
+    set_page(221, blocks=[_table_block(8, 2)])
+    set_page(
+        225,
+        blocks=[_table_block(7, 4, fill0="#8DB3E2")],
+    )
+    set_page(
+        257,
+        blocks=[
+            _table_block(
+                10,
+                2,
+                texts={
+                    (0, 0): "\u0420\u043e\u0441\u0430\u0442\u043e\u043c",
+                    (2, 0): "\u0410\u0420\u041c\u0417",
+                    (4, 0): "\u0422\u0412\u042d\u041b",
+                },
+            )
+        ],
+    )
+    set_page(264, blocks=[_table_block(14, 4)])
+
+    def image_block(bbox):
+        return Block(kind="image", bbox=bbox, image=_tiny_png())
+
+    set_page(81, blocks=[image_block((56.7, 110.3, 357.3, 303.6))])
+    set_page(83, blocks=[image_block((60.3, 67.0, 356.6, 253.4))])
+    set_page(84, blocks=[image_block((60.3, 67.0, 356.6, 253.4))])
+    set_page(101, blocks=[image_block((59.9, 311.0, 357.5, 450.6))])
+    set_page(170, blocks=[image_block((54.1, 130.3, 364.5, 545.0))])
+    set_page(251, blocks=[image_block((58.3, 172.0, 357.3, 347.5))])
+
+    for page in pages[:200]:
+        page.blocks.append(Block(kind="paragraph", text="x" * 4000, bbox=[0, 0, 10, 10]))
+    return Document(pages=pages)
+
+
 def test_mir_check_structure():
     module = _load_quality_cases()
-    doc = _base_doc(370)
-    for page in doc.pages[:110]:
-        page.blocks.append(Block(kind="table", bbox=[0, 0, 10, 10], table=_table([["a"]])))
-    # Force char_count over threshold with text on pages.
-    for page in doc.pages[:200]:
-        page.blocks.append(Block(kind="paragraph", text="x" * 4000, bbox=[0, 0, 10, 10]))
-    assert module.check_mir(doc) == []
+    assert module.check_mir(_mir_doc()) == []
     assert any("expected 370" in e for e in module.check_mir(_base_doc(1)))
+
+    broken = _mir_doc()
+    broken.pages[99].blocks = list(broken.pages[99].blocks)
+    for block in broken.pages[99].blocks:
+        if block.table is not None:
+            block.table = _shape_table(7, 12)
+            break
+    assert module.check_mir(broken)
 
 
 REAL_FILES = {

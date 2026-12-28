@@ -89,6 +89,85 @@ def _page_layout(doc: Document) -> tuple[float, float, float, float, float, floa
     return page_w, page_h, left, right, top, bottom
 
 
+
+def _flow_margins_by_size(doc: Document) -> dict[tuple[float, float], tuple[float, float]]:
+    """Content margins for each page-size class of a flow document.
+
+    Flow DOCX sections can change page size (book pages mixed with landscape
+    tables), but a single document-wide margin derived from portrait prose
+    leaves too little width for near-page-wide landscape tables and shifts
+    their headings. Recompute margins per size class; portrait classes keep
+    prose margins, landscape classes include table extents so the source table
+    grid fits without compressing columns and font sizes.
+    """
+    groups: dict[tuple[float, float], dict[str, object]] = {}
+    for page in doc.pages:
+        pw = float(page.width) if page.width > 0 else 0.0
+        ph = float(page.height) if page.height > 0 else 0.0
+        if pw <= 0 or ph <= 0:
+            continue
+        key = (round(pw, 1), round(ph, 1))
+        group = groups.setdefault(
+            key,
+            {
+                "w": pw,
+                "h": ph,
+                "lefts": [],
+                "rights": [],
+                "all_lefts": [],
+                "all_rights": [],
+            },
+        )
+        page_area = max(1.0, pw * ph)
+        for block in page.blocks:
+            x0, top, x1, bottom = block.bbox
+            if x1 <= x0 or bottom <= top:
+                continue
+            if block.kind == "image" and (x1 - x0) * (bottom - top) >= 0.85 * page_area:
+                continue
+            if x1 < 0 or bottom < 0 or x0 > pw or top > ph:
+                continue
+            lx = _clamp(x0, 0.0, pw)
+            rx = _clamp(pw - x1, 0.0, pw)
+            group["all_lefts"].append(lx)
+            group["all_rights"].append(rx)
+            if block.kind not in ("table", "image"):
+                group["lefts"].append(lx)
+                group["rights"].append(rx)
+
+    result: dict[tuple[float, float], tuple[float, float]] = {}
+    default = 54.0
+    for key, group in groups.items():
+        pw = float(group["w"])
+        ph = float(group["h"])
+        landscape = pw > ph
+        text_lefts = group["lefts"]
+        text_rights = group["rights"]
+        include_objects = False
+        if landscape:
+            if text_lefts and text_rights:
+                text_left = min(text_lefts)
+                text_right = min(text_rights)
+                include_objects = (
+                    text_left > pw * 0.05 and text_right > pw * 0.05
+                )
+            else:
+                include_objects = True
+        if include_objects:
+            lefts = group["all_lefts"] or text_lefts
+            rights = group["all_rights"] or text_rights
+        else:
+            lefts = text_lefts or group["all_lefts"]
+            rights = text_rights or group["all_rights"]
+        left = _clamp(min(lefts) if lefts else default, 18.0, min(126.0, pw * 0.32))
+        right = _clamp(min(rights) if rights else default, 18.0, min(126.0, pw * 0.32))
+        if left + right > pw * 0.8:
+            left = right = default
+        result[key] = (left, right)
+    return result
+
+
+
 def _body_style(doc: Document) -> tuple[float, str]:
     sizes: dict[float, int] = {}
     fonts: dict[str, int] = {}
@@ -2399,7 +2478,10 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
 
     d = DocxDocument()
     body_size, default_font = _body_style(doc)
-    page_w, page_h, left, right, _layout_top, _layout_bottom = _page_layout(doc)
+    page_w, page_h, layout_left, layout_right, _layout_top, _layout_bottom = _page_layout(doc)
+    margins_by_size = _flow_margins_by_size(doc)
+    first_key = (round(page_w, 1), round(page_h, 1))
+    left, right = margins_by_size.get(first_key, (layout_left, layout_right))
     # Word's real font rasterization/kerning can be a fraction of a point wider
     # than our Pillow measurements. Manual-layout paragraphs use a small
     # negative right indent as wrap slack while section margins stay exact.
@@ -2432,6 +2514,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
         (left, right, top_margin, bottom_margin),
     )
     current_size = (page_w, page_h)
+    current_margins = [left, right]
     if doc.title:
         d.core_properties.title = sanitize_text(doc.title)
     d.core_properties.comments = f"Converted from PDF by PdfToAll (engine: {doc.engine})"
@@ -2443,13 +2526,21 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
     for page_index, page in enumerate(doc.pages):
         page_pw = float(page.width) if page.width > 0 else page_w
         page_ph = float(page.height) if page.height > 0 else page_h
-        page_right = page_pw - right
         if page_index > 0 and (
             abs(page_pw - current_size[0]) > 2.0 or abs(page_ph - current_size[1]) > 2.0
         ):
+            size_key = (round(page_pw, 1), round(page_ph, 1))
+            if size_key in margins_by_size:
+                current_margins[:] = margins_by_size[size_key]
             section = d.add_section(WD_SECTION.NEW_PAGE)
-            _configure_page(section, page_pw, page_ph, (left, right, top_margin, bottom_margin))
+            _configure_page(
+                section,
+                page_pw,
+                page_ph,
+                (current_margins[0], current_margins[1], top_margin, bottom_margin),
+            )
             current_size = (page_pw, page_ph)
+        page_right = page_pw - current_margins[1]
 
         anchor_par = d.add_paragraph()
         anchor_par.paragraph_format.space_before = Pt(0)
@@ -2499,7 +2590,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
             borders.append(bottom)
             ppr.append(borders)
             paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-            left_indent = max(0.0, float(rule["x0"]) - left)
+            left_indent = max(0.0, float(rule["x0"]) - current_margins[0])
             right_indent = max(0.0, _page_right - float(rule["x1"]))
             if left_indent > 0.01:
                 paragraph.paragraph_format.left_indent = Pt(left_indent)
@@ -2641,7 +2732,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                     paragraph = d.add_paragraph()
                 paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
                 paragraph.paragraph_format.left_indent = Pt(
-                    max(0.0, float(line.bbox[0]) - left)
+                    max(0.0, float(line.bbox[0]) - current_margins[0])
                 )
                 paragraph.paragraph_format.right_indent = Pt(-2.0)
                 paragraph.paragraph_format.first_line_indent = Pt(0)
@@ -2679,8 +2770,8 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
             if split is not None:
                 kept, number_run = split
                 paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-                left_stop = max(0.0, float(line.bbox[0]) - left)
-                right_stop = max(0.0, float(line.bbox[2]) - left)
+                left_stop = max(0.0, float(line.bbox[0]) - current_margins[0])
+                right_stop = max(0.0, float(line.bbox[2]) - current_margins[0])
                 leading_tab = left_stop > 0.25
                 if leading_tab:
                     paragraph.paragraph_format.tab_stops.add_tab_stop(
@@ -2714,7 +2805,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
             else:
                 paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
                 stretch = _line_stretch_amount(line, block, default_font, body_size)
-                left_indent = max(0.0, float(line.bbox[0]) - left)
+                left_indent = max(0.0, float(line.bbox[0]) - current_margins[0])
                 if left_indent > 0.25:
                     paragraph.paragraph_format.left_indent = Pt(left_indent)
                 if stretch > 2.0:
@@ -2782,7 +2873,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
             alignment = (
                 WD_ALIGN_PARAGRAPH.JUSTIFY
                 if block.align == "justify"
-                else _alignment(block, page_pw, left, right)
+                else _alignment(block, page_pw, current_margins[0], current_margins[1])
             )
             plans: list = [None] * len(lines)
             manual_layout = False
@@ -2848,7 +2939,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
             else:
                 base_left = float(lines[0].bbox[0])
                 first_indent = 0.0
-            left_indent = max(0.0, base_left - left)
+            left_indent = max(0.0, base_left - current_margins[0])
             right_x = max(float(line.bbox[2]) for line in lines)
             is_justified = alignment == WD_ALIGN_PARAGRAPH.JUSTIFY
             is_right = alignment == WD_ALIGN_PARAGRAPH.RIGHT
@@ -2883,13 +2974,13 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                 stops: list[float] = []
                 for line in lines:
                     for stop_abs in getattr(line, "tab_stops", None) or []:
-                        stops.append(float(stop_abs) - left)
+                        stops.append(float(stop_abs) - current_margins[0])
                 for index, line in enumerate(lines):
                     if index > 0 and float(line.bbox[0]) > base_left + 0.3:
-                        stops.append(float(line.bbox[0]) - left)
+                        stops.append(float(line.bbox[0]) - current_margins[0])
                 stops = _dedupe_tab_stops(stops)
                 _add_tab_stops(paragraph, stops)
-                cursor_rel = max(0.0, base_left - left)
+                cursor_rel = max(0.0, base_left - current_margins[0])
                 for index, line in enumerate(lines):
                     if index:
                         _add_break(paragraph)
@@ -2899,7 +2990,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                     ):
                         _add_tabs_to_target(
                             paragraph,
-                            float(line.bbox[0]) - left,
+                            float(line.bbox[0]) - current_margins[0],
                             cursor_rel,
                             stops,
                         )
@@ -2939,14 +3030,14 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
             for index, line in enumerate(lines):
                 if index:
                     _add_break(paragraph)
-                _add_line_tab_stops(paragraph, line, left, added_tabs)
+                _add_line_tab_stops(paragraph, line, current_margins[0], added_tabs)
                 specs = _line_specs(line, block)
                 if (
                     index > 0
                     and alignment == WD_ALIGN_PARAGRAPH.LEFT
                     and float(line.bbox[0]) > base_left + 0.3
                 ):
-                    stop = round(float(line.bbox[0]) - left, 2)
+                    stop = round(float(line.bbox[0]) - current_margins[0], 2)
                     if stop > 0.25:
                         if stop not in added_tabs:
                             paragraph.paragraph_format.tab_stops.add_tab_stop(
@@ -2999,7 +3090,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
             alignment = (
                 WD_ALIGN_PARAGRAPH.JUSTIFY
                 if block.align == "justify"
-                else _alignment(block, page_pw, left, right)
+                else _alignment(block, page_pw, current_margins[0], current_margins[1])
             )
             first_specs = _line_specs(lines[0], block)
             first_current = "".join(spec.text or "" for spec in first_specs).lstrip()
@@ -3076,7 +3167,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
             else:
                 base_left = float(lines[0].bbox[0])
                 first_indent = 0.0
-            left_indent = max(0.0, base_left - left)
+            left_indent = max(0.0, base_left - current_margins[0])
             right_x = max(float(line.bbox[2]) for line in lines)
             is_justified = alignment == WD_ALIGN_PARAGRAPH.JUSTIFY
             is_right = alignment == WD_ALIGN_PARAGRAPH.RIGHT
@@ -3124,7 +3215,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                 fallback_font = line.font_name or block.font_name or default_font
                 if bullet_split is not None:
                     marker_run, body_specs = bullet_split
-                    tab_pos = max(1.0, float(line.marker_body_x) - left)
+                    tab_pos = max(1.0, float(line.marker_body_x) - current_margins[0])
                     rounded_tab = round(tab_pos, 2)
                     if rounded_tab not in added_tabs:
                         paragraph.paragraph_format.tab_stops.add_tab_stop(
@@ -3190,7 +3281,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                         _add_tabs_to_target(
                             paragraph,
                             tab_pos,
-                            max(0.0, float(line.bbox[0]) - left + marker_width),
+                            max(0.0, float(line.bbox[0]) - current_margins[0] + marker_width),
                             manual_stops,
                         )
                     else:
@@ -3236,26 +3327,26 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                 stops: list[float] = []
                 for line in lines:
                     for stop_abs in getattr(line, "tab_stops", None) or []:
-                        stops.append(float(stop_abs) - left)
+                        stops.append(float(stop_abs) - current_margins[0])
                 for index, line in enumerate(lines):
                     if index > 0 and float(line.bbox[0]) > base_left + 0.3:
-                        stops.append(float(line.bbox[0]) - left)
+                        stops.append(float(line.bbox[0]) - current_margins[0])
                 if (
                     plans[0] is None
                     and block.kind == "bullet"
                     and float(getattr(lines[0], "marker_body_x", 0.0) or 0.0) > 0
                 ):
-                    stops.append(float(lines[0].marker_body_x) - left)
+                    stops.append(float(lines[0].marker_body_x) - current_margins[0])
                 manual_stops = _dedupe_tab_stops(stops)
                 _add_tab_stops(paragraph, manual_stops)
-                cursor_rel = max(0.0, base_left - left)
+                cursor_rel = max(0.0, base_left - current_margins[0])
                 for index, line in enumerate(lines):
                     if index:
                         _add_break(paragraph)
                     if index > 0 and float(line.bbox[0]) > base_left + 0.3:
                         _add_tabs_to_target(
                             paragraph,
-                            float(line.bbox[0]) - left,
+                            float(line.bbox[0]) - current_margins[0],
                             cursor_rel,
                             manual_stops,
                         )
@@ -3282,13 +3373,13 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
             for index, line in enumerate(lines):
                 if index:
                     _add_break(paragraph)
-                _add_line_tab_stops(paragraph, line, left, added_tabs)
+                _add_line_tab_stops(paragraph, line, current_margins[0], added_tabs)
                 if (
                     index > 0
                     and alignment == WD_ALIGN_PARAGRAPH.LEFT
                     and float(line.bbox[0]) > base_left + 0.3
                 ):
-                    stop = round(float(line.bbox[0]) - left, 2)
+                    stop = round(float(line.bbox[0]) - current_margins[0], 2)
                     if stop > 0.25:
                         if stop not in added_tabs:
                             paragraph.paragraph_format.tab_stops.add_tab_stop(
@@ -3424,12 +3515,12 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                     ):
                         centered = True
                     else:
-                        content_width = max(1.0, page_right - left)
+                        content_width = max(1.0, page_right - current_margins[0])
                         page_center = page_pw / 2.0
                         if (
                             block_w >= line_w - 1.0
                             and block_w < content_width * 0.80
-                            and float(first_line.bbox[0]) > left + 12.0
+                            and float(first_line.bbox[0]) > current_margins[0] + 12.0
                             and abs(line_center - page_center)
                             <= max(8.0, page_pw * 0.03)
                         ):
@@ -3441,19 +3532,19 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                     paragraph = d.add_paragraph()
                 if single_plan is not None:
                     paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-                    left_indent = max(0.0, float(first_line.bbox[0]) - left)
+                    left_indent = max(0.0, float(first_line.bbox[0]) - current_margins[0])
                     paragraph.paragraph_format.left_indent = Pt(left_indent)
                     paragraph.paragraph_format.right_indent = Pt(-2.0)
                 elif centered:
                     paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                    left_indent = max(0.0, float(first_block.bbox[0]) - left - 6.0)
+                    left_indent = max(0.0, float(first_block.bbox[0]) - current_margins[0] - 6.0)
                     right_indent = max(0.0, page_right - float(first_block.bbox[2]) - 6.0)
                     paragraph.paragraph_format.left_indent = Pt(left_indent)
                     paragraph.paragraph_format.right_indent = Pt(right_indent)
                 else:
                     paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
                     row_x0 = min(float(line.bbox[0]) for _, line in fragments)
-                    left_indent = max(0.0, row_x0 - left)
+                    left_indent = max(0.0, row_x0 - current_margins[0])
                     if len(fragments) > 1:
                         if left_indent > 0.25:
                             leading_tab = True
@@ -3462,7 +3553,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                             )
                         last_stop = left_indent if leading_tab else 0.0
                         for _, line in fragments[1:]:
-                            stop = max(1.0, float(line.bbox[0]) - left)
+                            stop = max(1.0, float(line.bbox[0]) - current_margins[0])
                             if stop > last_stop + 0.25:
                                 paragraph.paragraph_format.tab_stops.add_tab_stop(
                                     Pt(stop)
@@ -3504,7 +3595,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                     for index, (block, line) in enumerate(fragments):
                         if index or (index == 0 and leading_tab):
                             _add_tab(paragraph)
-                        _add_line_tab_stops(paragraph, line, left, set())
+                        _add_line_tab_stops(paragraph, line, current_margins[0], set())
                         specs = _line_specs(line, block)
                         fallback_size = _safe_size(
                             line.font_size or block.font_size, body_size
@@ -3568,8 +3659,12 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                 desired_top = float(block.bbox[1])
                 paragraph = d.add_paragraph()
                 paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT
-                left_indent = max(0.0, float(block.bbox[0]) - left)
-                if left_indent > 0.25:
+                # Pictures wider than the prose margins (full-width
+                # illustrations on an otherwise text-margined page) need a
+                # negative left indent to keep their source x; Word allows the
+                # inline image to extend past the right margin.
+                left_indent = float(block.bbox[0]) - current_margins[0]
+                if abs(left_indent) > 0.25:
                     paragraph.paragraph_format.left_indent = Pt(left_indent)
                 paragraph.paragraph_format.right_indent = Pt(0)
                 paragraph.paragraph_format.space_after = Pt(0)
@@ -3601,9 +3696,9 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                     d,
                     block,
                     page_pw,
-                    left,
-                    right,
-                    max(72.0, page_pw - left - right),
+                    current_margins[0],
+                    current_margins[1],
+                    max(72.0, page_pw - current_margins[0] - current_margins[1]),
                     body_size,
                     default_font,
                 )
@@ -3632,7 +3727,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                 paragraph = d.add_paragraph()
                 level = min(max(block.level or 1, 1), 4)
                 paragraph.style = d.styles[f"Heading {level}"]
-                paragraph.alignment = _alignment(block, page_pw, left, right)
+                paragraph.alignment = _alignment(block, page_pw, current_margins[0], current_margins[1])
                 paragraph.paragraph_format.space_before = Pt(0)
                 paragraph.paragraph_format.space_after = Pt(0)
                 line = clean_lines[0]
@@ -3644,7 +3739,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                     if baseline > 0.0
                     else float(block.bbox[1])
                 )
-                left_indent = max(0.0, float(line.bbox[0]) - left)
+                left_indent = max(0.0, float(line.bbox[0]) - current_margins[0])
                 if left_indent > 0.25:
                     paragraph.paragraph_format.left_indent = Pt(left_indent)
                 heading_specs = _line_specs(line, block)
@@ -3671,7 +3766,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                 marker = (block.marker or "").strip()
                 if _is_lettered_marker(marker):
                     paragraph = d.add_paragraph()
-                    paragraph.alignment = _alignment(block, page_pw, left, right)
+                    paragraph.alignment = _alignment(block, page_pw, current_margins[0], current_margins[1])
                     paragraph.paragraph_format.space_before = Pt(0)
                     paragraph.paragraph_format.space_after = Pt(0)
                     _add_styled_text(
@@ -3684,7 +3779,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                 else:
                     style = "List Number" if marker[:1].isdigit() else "List Bullet"
                     paragraph = d.add_paragraph(style=style)
-                    paragraph.alignment = _alignment(block, page_pw, left, right)
+                    paragraph.alignment = _alignment(block, page_pw, current_margins[0], current_margins[1])
                     paragraph.paragraph_format.space_before = Pt(0)
                     paragraph.paragraph_format.space_after = Pt(0)
                     _add_styled_text(
@@ -3716,7 +3811,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                     paragraph = d.add_paragraph(style=f"Heading {level}")
                 else:
                     paragraph = d.add_paragraph()
-                paragraph.alignment = _alignment(block, page_pw, left, right)
+                paragraph.alignment = _alignment(block, page_pw, current_margins[0], current_margins[1])
                 paragraph.paragraph_format.space_before = Pt(0)
                 paragraph.paragraph_format.space_after = Pt(0)
                 size = _safe_size(block.font_size, body_size)
