@@ -3,6 +3,7 @@ import { tryRenderLayoutDocx } from './layout-preview.js';
 import { parseXlsxWorkbook, renderXlsxSheet } from './xlsx-preview.js';
 import { tryRenderPptxPreview } from './pptx-preview.js';
 import { renderMarkdownPreview } from './markdown-preview.js';
+import { fixFlowPreview } from './flow-preview-fix.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.mjs', import.meta.url).href;
 const STANDARD_FONTS_URL = new URL('./vendor/standard_fonts/', import.meta.url).href;
@@ -1018,89 +1019,7 @@ function asArrayBuffer(bytes) {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
 }
 
-/* flow-preview-fix:start */
-function fixFlowPreview(bodyHost, styleHost) {
-  // docx-preview renders anchored full-page shapes (the transparent vector
-  // decoration layer of forms: underlines, boxes) as in-flow images, pushing
-  // all text down by one page. Move page-sized images to absolute page
-  // backgrounds behind the article content.
-  for (const section of bodyHost.querySelectorAll('section.docx')) {
-    const pageW = parseFloat(section.style.width);
-    const pageH = parseFloat(section.style.minHeight || section.style.height);
-    if (!(pageW > 0 && pageH > 0)) continue;
-    let moved = false;
-    for (const img of [...section.querySelectorAll('img')]) {
-      const w = parseFloat(img.style.width);
-      const h = parseFloat(img.style.height);
-      if (!(w > 0 && h > 0)) continue;
-      if (Math.abs(w - pageW) > 2.5 || Math.abs(h - pageH) > 2.5) continue;
-      const holder = img.parentElement;
-      section.insertBefore(img, section.firstChild);
-      if (holder && holder !== section && !holder.textContent.trim() && !holder.children.length) {
-        holder.remove();
-      }
-      img.style.position = 'absolute';
-      img.style.left = '0';
-      img.style.top = '0';
-      img.style.width = `${pageW}pt`;
-      img.style.height = `${pageH}pt`;
-      img.style.zIndex = '0';
-      img.style.pointerEvents = 'none';
-      moved = true;
-    }
-    if (moved) {
-      section.style.position = 'relative';
-      const article = section.querySelector(':scope > article');
-      if (article) {
-        article.style.position = 'relative';
-        article.style.zIndex = '1';
-      }
-    }
-  }
-  // docx-preview merges the linked Heading Char style (blue, theme font) into
-  // heading spans; our generated headings are explicit runs, so a plain
-  // (non-!important) override restores the styles.xml heading look while
-  // inline run colors/fonts still win.
-  const style = document.createElement('style');
-  style.textContent = [
-    'p.docx_heading1 span,p.docx_heading2 span,p.docx_heading3 span,p.docx_heading4 span{color:#000;font-family:Arial,sans-serif;}',
-  ].join('\n');
-  styleHost.appendChild(style);
-  stretchJustifiedBreaks(bodyHost);
-}
-
-function stretchJustifiedBreaks(root) {
-  // Browsers do not justify the line before a forced <br/>, but Word does
-  // when the break is inside a justified paragraph. Split such paragraphs
-  // into per-source-line blocks and stretch every segment but the last.
-  for (const p of [...root.querySelectorAll('p')]) {
-    if (!p.querySelector('br')) continue;
-    if (getComputedStyle(p).textAlign !== 'justify') continue;
-    const segments = [[]];
-    for (const node of [...p.childNodes]) {
-      const br = (node.nodeName === 'BR' ? node : node.querySelector?.('br'));
-      if (br) {
-        segments.push([]);
-        continue;
-      }
-      segments[segments.length - 1].push(node);
-    }
-    if (segments.length < 2) continue;
-    const lineHeight = getComputedStyle(p).lineHeight;
-    const fragment = document.createDocumentFragment();
-    segments.forEach((nodes, index) => {
-      const div = document.createElement('div');
-      div.style.textAlign = 'justify';
-      if (index < segments.length - 1) div.style.textAlignLast = 'justify';
-      if (lineHeight) div.style.lineHeight = lineHeight;
-      if (!nodes.length) div.style.minHeight = '1em';
-      for (const node of nodes) div.appendChild(node);
-      fragment.appendChild(div);
-    });
-    p.replaceChildren(fragment);
-  }
-}
-/* flow-preview-fix:end */
+/* flow-preview-fix: moved to flow-preview-fix.js */
 
 async function renderResultContent(fmt, data, container, item, token) {
   if (fmt === 'md') {
@@ -1130,6 +1049,15 @@ async function renderResultContent(fmt, data, container, item, token) {
     const styleHost = el('div', 'docx-style-host');
     const bodyHost = el('div', 'docx-body');
     container.replaceChildren(styleHost, bodyHost);
+    let documentXml = null;
+    try {
+      const zip = await window.JSZip.loadAsync(asArrayBuffer(data));
+      const entry = zip.file('word/document.xml');
+      if (entry) documentXml = await entry.async('string');
+    } catch (error) {
+      console.warn('flow preview XML metadata unavailable', error);
+    }
+    if (token !== state.resultRenderToken) return;
     await window.docx.renderAsync(
       asArrayBuffer(data),
       bodyHost,
@@ -1138,7 +1066,7 @@ async function renderResultContent(fmt, data, container, item, token) {
     );
     if (token !== state.resultRenderToken) return;
     if (!bodyHost.childNodes.length) throw new Error('пустой документ');
-    fixFlowPreview(bodyHost, styleHost);
+    fixFlowPreview(bodyHost, styleHost, documentXml);
     // docx-preview keeps the original page width; scale the rendered pages down to the pane.
     for (const page of bodyHost.querySelectorAll('section.docx')) {
       const width = page.scrollWidth;
