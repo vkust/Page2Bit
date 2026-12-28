@@ -4,6 +4,74 @@
 PdfToAll. Читай целиком перед первой правкой: здесь то, что уже проверено запуском, и то, что
 выглядит рабочим, но не проверено.
 
+## 29.12.2026 — декорации OCR-сканов (печать, подписи, линейки): UniDoc 0.2.7 и PdfToAll 0.1.41
+
+**Задача:** закрыть остаток проверки `plan.pdf` — на стр. 1 скана в DOCX не воспроизводились синяя печать,
+рукописные подписи, линии для подписей и жирная линейка под шапкой (OCR-выход оставался чистым текстом без
+растрового фона). Реализован прозрачный фоновый слой декораций OCR-страниц.
+
+**UniDoc 0.2.7:**
+- `crates/unidoc-engine/src/ocr_support.rs`: `ocr_decoration_background(image, text_boxes, table_boxes)`
+  собирает из растра скана RGBA-слой: цветные чернила (`chroma>=18`, `luma<235`, компонента >=12 px и
+  >=10 цветных пикселей — синяя печать/подписи; цветные пиксели сохраняются даже внутри OCR-боксов),
+  длинные тёмные горизонтальные пробеги (`min_run=45 px`, сохраняются и внутри текстовых боксов, чтобы
+  линии для подписей под/над текстом не терялись), тёмные формы вне текстовых боксов (area>=30, ширина>=30,
+  вытянутые или area>=400); компоненты, занимающие >90% ширины/высоты, отбрасываются; области таблиц
+  маскируются с запасом 5 px (сетку/заливки рисует нативная таблица); при <20 сохранённых пикселей — `None`.
+  Глифы обычного текста внутри OCR-боксов в слой не попадают, поэтому текст остаётся редактируемым.
+- `crates/unidoc-engine/src/pdf_pipeline.rs`: `OcrPage` получил поле `background: Option<ImageAsset>`;
+  `parse_ocr_page` строит `table_boxes` через `RectMap::to_pixel_bbox` и вызывает
+  `ocr_decoration_background(&rendered, &text_boxes, &table_boxes)`; `finish_ocr_page` кладёт слой в
+  `Page.background` (если после OCR есть блоки; для пустой страницы остаётся image-fallback без фона).
+  В PdfToAll слой рентерится существующим page-anchored путём (`behindDoc=1` в flow и layout DOCX;
+  растягивается на размер страницы, поэтому совпадает с координатами PDF).
+- Тест: `ocr_support::tests::decoration_background_keeps_stamp_and_rule_but_not_text` (текст в боксе
+  маскируется, синяя печать поверх бокса и длинная линейка сохраняются, одиночный шум отбрасывается).
+- Проверка на `plan.pdf`: фон появляется только на стр. 1 (1654×2339 PNG, 252 565 Б), стр. 2–6 — `None`.
+  Word COM-экспорт flow/layout: 6/6 стр.; стр. 1 flow MAD 8.64→7.69, layout 8.47→7.52, стр. 2–6 без
+  изменений (flow 27.62/17.38/16.75/14.99/17.41, layout 20.53/14.27/16.36/14.82/17.03); визуально печать,
+  рукописные подписи, линии для подписей и жирная линейка под шапкой совпадают с исходником в обоих режимах
+  (`%TEMP%\opencode\audit-bg-0140`).
+- **Релиз:** коммиты `ab41b70` (fix), `5225ef3` (release bump); CI main `52385750756` success, CI tag
+  v0.2.7 `52385757081` success, Release `52385757011` success; asset
+  `unidoc-engine-0.2.7-windows-x64.zip` — **43 571 182 Б**, SHA-256
+  `69dc285f757a06808e28048c3975b9201525b56d965c8a3208f8c3d374965697`; `cargo test --workspace --locked`
+  — **313 passed** (с моделями), `cargo fmt --all -- --check` и
+  `cargo clippy --locked --workspace --all-targets -- -D warnings` чистые.
+
+**PdfToAll 0.1.41:**
+- `src/pdftoall/unidoc_pack.py`: пин `UNIDOC_PACK_VERSION="0.2.7"`, URL `v0.2.7`, SHA-256
+  `69dc285f…` (43 571 182 Б); тесты `test_api.py`/`test_unidoc_pack.py` обновлены.
+- `benchmarks/quality_cases.py`: `check_plan` требует непустой `background` на стр. 1 и его отсутствие на
+  стр. 2–6; синтетическая фикстура `_plan_doc()` в `tests/test_quality_cases.py` получила `_tiny_png()`
+  на стр. 1 и негативные проверки; `tests/test_ocr_flow.py` — новый
+  `test_flow_docx_anchors_ocr_decoration_background` (flow-DOCX ставит фон якорем `behindDoc=1`, 1 media).
+- **Тесты:** `pytest` — **244 passed, 5 skipped**; с `PDFTOALL_QUALITY_REAL=1 pytest tests/test_quality_cases.py`
+  (debug UniDoc 0.2.7) — **6 passed** (83 с); `ruff`, `node --check`, `version.py --check` (0.1.41) чистые.
+- **Релиз:** коммиты `67fd046` (tests/quality), `6b9c50e` (release 0.1.41 + pin/docs); release workflow
+  `52387335442` success, CI main `52387327625` success. Ассеты v0.1.41:
+  `PdfToAll_0.1.41_x64-setup.exe` 48 869 978 Б (SHA-256
+  `c5b039751ed32dbc699868621d60b79df3b290a85612f59ffe0ef376577c2f6a`),
+  `PdfToAll_0.1.41_x64_en-US.msi` 50 094 080 Б (SHA-256
+  `be30cc0acbbf54a011ddb7082dbe9c26a94639579707b23f4cc4b61681094387`), windows zip 47 223 027 Б
+  (SHA-256 `5aaaf71b37f970129c47961a499cba256ede448a013cdef453a2d9667f61720a`), `.deb` 63 677 296 Б
+  (SHA-256 `312bdb0597a7c0c06e83e64fb26e91a7d7ad010b01389ee37b6490a10d666900`), `.rpm` 63 770 812 Б
+  (SHA-256 `9621029cd2151df25c4a37fc9b14394e6995300c2b8143c135dca824a922fa93`), `.tar.gz` 62 480 307 Б
+  (SHA-256 `29726d36bf74debcab12da2fcfb8a528a52414c03b1fe05acc9393f03403cfe1`), `SHA256SUMS.txt` 579 Б.
+- **Live (29.12.2026):** установлен NSIS 0.1.41 (`/S`, SHA-256 совпал), exe версии 0.1.41; при запуске
+  UniDoc автообновился 0.2.6→**0.2.7** (~6 с; `%LOCALAPPDATA%\PdfToAll\unidoc\VERSION=0.2.7`,
+  `/unidoc-pack` `installed=true, version=0.2.7, update_available=false`), `/health` `0.1.41`
+  (`native:true, unidoc:true`). `/convert` установленным API (`engine=unidoc`, `plan.pdf`): flow 27.07 с /
+  **200 276 Б** (1 media `word/media/image1.png` 252 565 Б, 1 `wp:anchor` `behindDoc=1`), layout 25.03 с /
+  **202 598 Б** (то же); Word COM-экспорт обоих DOCX — 6 стр., MAD как в аудите (flow p1 7.69, layout p1
+  7.52). В UI (WebView2 CDP `9223`) загружен `plan.pdf`, вкладки DOCX/XLSX/PPTX/MD без ошибок, в
+  предпросмотре DOCX фоновая картинка 1654×2339 отрисована за текстом; известный остаток `docx-preview` —
+  перенос колонок стр. 1 иначе, чем в Word. Приложение закрыто, порты 8765/9223 свободны
+  (`%TEMP%\opencode\live-0141-output`).
+- **Остаток:** декорации сканов — растровый фон (не редактируются); отдельные изображения
+  (`parse_image`) пока без фонового слоя декораций; inline-формулы в flow — якорные неизменяемые картинки;
+  `docx-preview` на стр. 1 `plan.pdf` переносит колонки иначе, чем Word (сам DOCX в Word корректен).
+
 ## 28.12.2026 — повторная проверка aerodynamics04.pdf и plan.pdf: UniDoc 0.2.6 и PdfToAll 0.1.40
 
 **Проверка:** по запросу «распознанный документ должен быть идентичен исходному» заново разобраны
@@ -61,7 +129,7 @@ PdfToAll. Читай целиком перед первой правкой: зд
   layout: 8.46→8.47, 26.41→20.53, 17.07→14.27, 16.73→16.36, 15.58→14.82, 17.05→17.03 (высокий
   абсолютный MAD из-за серого фона скана; flow p2/p3 чуть выше из-за метрик Arial/обоснования пробелов,
   визуально списки/заголовки совпадают).
-- **Остаток:** на p1 скана не воспроизводятся от руки подписи, синяя печать, горизонтальные линии для
+- **Остаток (на момент 0.1.40; печать/подписи/линейки исправлены в UniDoc 0.2.7 и PdfToAll 0.1.41 — см. секцию выше):** на p1 скана не воспроизводятся от руки подписи, синяя печать, горизонтальные линии для
   подписей и жирная линейка под шапкой — OCR-выход остаётся чистым редактируемым текстом без растрового
   фона (как и раньше для сканов); inline-формулы в flow — якорные неизменяемые картинки; возможны
   небольшие отличия метрик шрифтов Word vs скан.
@@ -695,7 +763,7 @@ false. Uninstaller NSIS (`installer-hooks.nsh`, `NSIS_HOOK_PREUNINSTALL`) уда
 (FastAPI) + десктоп-оболочка на Tauri 2 (`desktop/`). Лицензия MIT, третьи стороны — см. `docs/licensing.md`.
 
 Репозиторий: https://github.com/vkust/PdfToAll (публичный). Ветка `main`, релизы по тегам `v*`.
-Текущая версия `0.1.40`; релиз v0.1.36 опубликован с `.deb` (63 705 614 Б), `.rpm` (63 803 469 Б),
+Текущая версия `0.1.41` (UniDoc 0.2.7); релиз v0.1.36 опубликован с `.deb` (63 705 614 Б), `.rpm` (63 803 469 Б),
 `.tar.gz` (62 504 706 Б), windows `.zip` (47 249 212 Б), `PdfToAll_0.1.36_x64-setup.exe` (48 930 906 Б),
 `PdfToAll_0.1.36_x64_en-US.msi` (50 163 712 Б), `SHA256SUMS.txt` (579 Б) и
 **OCR engine pack 1.0.13** (`pdftoall-engines-1.0.13-windows-x64.zip`, 1 812 667 435 Б, SHA-256
