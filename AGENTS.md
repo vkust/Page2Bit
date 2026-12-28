@@ -4,6 +4,65 @@
 PdfToAll. Читай целиком перед первой правкой: здесь то, что уже проверено запуском, и то, что
 выглядит рабочим, но не проверено.
 
+## 29.12.2026 — предпросмотр flow-DOCX: трекинг и табуляция (PdfToAll 0.1.42)
+
+**Проблема:** встроенный предпросмотр flow-DOCX (`docx-preview`) игнорировал межсимвольный трекинг
+(`w:rPr/w:spacing`) и заданные позиции табуляции (`w:tabs` рендерились как em-пробел), поэтому на
+`plan.pdf` стр. 1 заголовок переносился на две строки, колонки «СОГЛАСОВАНО»/«УТВЕРЖДЕНО» и строки
+подписей разъезжались, а после появления OCR-фона печать/подписи оказывались под неверно разложенным
+текстом (в Word сам DOCX корректен).
+
+**Решение (только веб-предпросмотр, UniDoc не менялся):**
+- Новый модуль `desktop/web/flow-preview-fix.js`: сюда перенесены `fixFlowPreview` и
+  `stretchJustifiedBreaks` из `app.js` (перенос полноcтраничных фоновых картинок за текст, чёрные
+  заголовки, justify перед `<br/>`) и добавлены:
+  - `parseFlowDocxParagraphs(xmlText)` — разбор `word/document.xml`: для прямых дочерних `<w:p>` тела
+    собираются left/bar-табуляции (`twips → px` делением на 15), число run-табуляций (`<w:tab/>`),
+    текст и `w:spacing` каждого run, компактный текст абзаца (без пробелов/em-пробелов);
+  - `applyFlowDocxParagraphFixes(bodyHost, xmlText)` — последовательное сопоставление DOM-абзацев
+    `section.docx > article > p` с дескрипторами по тексту (пропуск при несовпадении), применение
+    `letter-spacing = val/20 pt` к run-спанам (при совпадении числа стилизованных span и run) и
+    позиционирование табуляций: для абзацев с `.docx-tab-stop` (число совпадает с XML) ставится
+    `white-space: nowrap`, каждый tab-wrapper заменяется на `inline-block`-спейсер до следующей
+    left-табуляции `> cursor` (fallback — дефолтный шаг Word 0.5in = 48px), курсор считается по
+    фактическим `getBoundingClientRect()` относительно контентной границы родителя, поэтому позиции
+    не зависят от метрик браузерного шрифта;
+  - `fixFlowPreview(bodyHost, styleHost, xmlText)` вызывает новые фиксы перед `stretchJustifiedBreaks`.
+- `desktop/web/app.js`: импорт `fixFlowPreview` из модуля; в `renderResultContent` перед
+  `docx.renderAsync` читается `word/document.xml` через `JSZip` и передаётся в `fixFlowPreview`
+  (проверки `resultRenderToken` сохранены; при ошибке чтения XML предпросмотр работает как раньше).
+- Тест `tests/test_preview_modes.py::test_flow_preview_restores_character_spacing_and_tab_stops`:
+  собирает минимальный DOCX (заголовок с `w:spacing=-16` и tab-строка с остановками 93.55pt/343pt),
+  рендерит через `docx-preview` в headless Edge с модулем и проверяет `letter-spacing=-1.0666px`,
+  однострочный заголовок (высота < 1.5 line-height, ширина span помещается), `white-space: nowrap`,
+  две табуляции и позиции текста ≈124.73px/457.33px (±2px); статически проверяет импорт модуля в
+  `app.js` и чтение `word/document.xml`.
+
+**Проверка:** `pytest` — **245 passed, 5 skipped**; `ruff`, `node --check` всех web-файлов,
+`version.py --check` (0.1.42) чистые. Dev-UI (`ui-preview-0142`): предпросмотр `plan.pdf` стр. 1
+совпадает с Word — заголовок в одну строку, колонки/подписи на своих табуляциях, печать и подписи
+позади текста. Live: установлен NSIS 0.1.42 (`/S`, SHA-256 `ad7cce7e…`), exe 0.1.42; UniDoc остался
+**0.2.7** (`/unidoc-pack` `installed=true, version=0.2.7, update_available=false`), `/health` `0.1.42`
+(`native:true, unidoc:true`); через WebView2 CDP в UI загружен `plan.pdf`: вкладки DOCX/XLSX/PPTX/MD
+без ошибок, в предпросмотре flow-DOCX заголовок h=16px и `letter-spacing=-1.06667px`, tab-абзацы
+`nowrap` с 2 спейсерами, скриншот `%TEMP%\opencode\live-0142-output\ui-preview.png` совпадает с
+исходником/Word; приложение закрыто, порты 8765/9223 свободны.
+
+**Релиз PdfToAll 0.1.42:** коммиты `bf4f4e5` (fix/tests), `ccdf011` (release); release workflow
+`52393803945` success, CI main `52393796689` success. Ассеты v0.1.42:
+`PdfToAll_0.1.42_x64-setup.exe` 48 873 717 Б (SHA-256
+`ad7cce7e1deb4f1ee91d71b691a11cec40a8d0e1833b656cfa21690fac9f609d`),
+`PdfToAll_0.1.42_x64_en-US.msi` 50 094 080 Б (SHA-256
+`d8407a316e57b5c6498ed7e4b057c3e7c5276b9feb2d43e72342c6128a293475`), windows zip 47 224 894 Б
+(SHA-256 `b82ad722482060a787daf983d667b4f023002ec2f34df6f230a4980588f43a02`), `.deb` 63 676 772 Б
+(SHA-256 `2c672481958348414cc0f28d9994b1ced1d20647f22560d727fb8ea530963c5d`), `.rpm` 63 770 237 Б
+(SHA-256 `138fca98ef4114e5ea3284963a5c9e43f819e9b6acb2c17c22707abb93a07220`), `.tar.gz` 62 476 909 Б
+(SHA-256 `fa9c054537ab4ffaf757339ac6c4a5a9e799cfb2422abc7e0e090d697fce9ffb`), `SHA256SUMS.txt` 579 Б.
+
+**Остаток:** декорации сканов — растровый фон (не редактируются); отдельные изображения
+(`parse_image`) пока без фонового слоя декораций; inline-формулы в flow — якорные неизменяемые
+картинки; в предпросмотре возможны небольшие отличия метрик шрифтов браузера vs Arial в Word.
+
 ## 29.12.2026 — декорации OCR-сканов (печать, подписи, линейки): UniDoc 0.2.7 и PdfToAll 0.1.41
 
 **Задача:** закрыть остаток проверки `plan.pdf` — на стр. 1 скана в DOCX не воспроизводились синяя печать,
@@ -65,12 +124,13 @@ PdfToAll. Читай целиком перед первой правкой: зд
   **200 276 Б** (1 media `word/media/image1.png` 252 565 Б, 1 `wp:anchor` `behindDoc=1`), layout 25.03 с /
   **202 598 Б** (то же); Word COM-экспорт обоих DOCX — 6 стр., MAD как в аудите (flow p1 7.69, layout p1
   7.52). В UI (WebView2 CDP `9223`) загружен `plan.pdf`, вкладки DOCX/XLSX/PPTX/MD без ошибок, в
-  предпросмотре DOCX фоновая картинка 1654×2339 отрисована за текстом; известный остаток `docx-preview` —
-  перенос колонок стр. 1 иначе, чем в Word. Приложение закрыто, порты 8765/9223 свободны
+  предпросмотре DOCX фоновая картинка 1654×2339 отрисована за текстом; перенос колонок стр. 1 в
+  `docx-preview` исправлен в PdfToAll 0.1.42 (см. секцию выше). Приложение закрыто, порты 8765/9223 свободны
   (`%TEMP%\opencode\live-0141-output`).
 - **Остаток:** декорации сканов — растровый фон (не редактируются); отдельные изображения
   (`parse_image`) пока без фонового слоя декораций; inline-формулы в flow — якорные неизменяемые картинки;
-  `docx-preview` на стр. 1 `plan.pdf` переносит колонки иначе, чем Word (сам DOCX в Word корректен).
+  `docx-preview` на стр. 1 `plan.pdf` переносил колонки иначе, чем Word — исправлено в PdfToAll 0.1.42
+  (см. секцию выше).
 
 ## 28.12.2026 — повторная проверка aerodynamics04.pdf и plan.pdf: UniDoc 0.2.6 и PdfToAll 0.1.40
 
@@ -763,7 +823,7 @@ false. Uninstaller NSIS (`installer-hooks.nsh`, `NSIS_HOOK_PREUNINSTALL`) уда
 (FastAPI) + десктоп-оболочка на Tauri 2 (`desktop/`). Лицензия MIT, третьи стороны — см. `docs/licensing.md`.
 
 Репозиторий: https://github.com/vkust/PdfToAll (публичный). Ветка `main`, релизы по тегам `v*`.
-Текущая версия `0.1.41` (UniDoc 0.2.7); релиз v0.1.36 опубликован с `.deb` (63 705 614 Б), `.rpm` (63 803 469 Б),
+Текущая версия `0.1.42` (UniDoc 0.2.7); релиз v0.1.36 опубликован с `.deb` (63 705 614 Б), `.rpm` (63 803 469 Б),
 `.tar.gz` (62 504 706 Б), windows `.zip` (47 249 212 Б), `PdfToAll_0.1.36_x64-setup.exe` (48 930 906 Б),
 `PdfToAll_0.1.36_x64_en-US.msi` (50 163 712 Б), `SHA256SUMS.txt` (579 Б) и
 **OCR engine pack 1.0.13** (`pdftoall-engines-1.0.13-windows-x64.zip`, 1 812 667 435 Б, SHA-256
