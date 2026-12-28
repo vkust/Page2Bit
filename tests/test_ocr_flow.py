@@ -45,13 +45,18 @@ def test_cell_visual_lines_splits_newline_runs_from_unidoc():
     ]
 
 
-def test_fit_cell_font_size_uses_visual_lines_not_joined_cell_text():
-    from pdftoall.render.docx_layout import _fit_cell_font_size
+def test_fit_cell_font_size_uses_visual_lines_not_joined_cell_text(monkeypatch):
+    from pdftoall.render import docx_layout
 
+    monkeypatch.setattr(
+        docx_layout,
+        "_measure_word_width",
+        lambda text, font, size, bold, italic: len(text) * size * 0.54,
+    )
     cell = _ocr_cell()
     # Cell width 176.5 - 9.16/3/0.8 padding leaves ~163.5pt; the widest visual
     # line fits at 11pt instead of shrinking the whole cell to the 7pt floor.
-    assert _fit_cell_font_size(cell, "Arial", 11.0, 163.5) == 11.0
+    assert docx_layout._fit_cell_font_size(cell, "Arial", 11.0, 163.5) == 11.0
 
 
 def test_ocr_cell_pitch_caps_engine_pitch_to_fixed_row_height():
