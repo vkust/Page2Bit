@@ -371,15 +371,22 @@ def _cell_line_pitch(cell: TableCell, n_lines: int, size: float) -> float | None
         return None
     engine_pitch = float(getattr(cell, "line_pitch", 0.0) or 0.0)
     if engine_pitch > 0.5 and size * 0.70 <= engine_pitch <= size * 4.0:
-        return engine_pitch
+        # Word's exact spacing applies to every line; cap the measured OCR
+        # pitch to the fixed row height with a small border/rounding slack.
+        if cell.bbox and len(cell.bbox) == 4:
+            cell_h = float(cell.bbox[3]) - float(cell.bbox[1])
+            avail = cell_h - float(cell.pad_top or 0.0) - float(cell.pad_bottom or 0.0)
+            if avail > 0.0:
+                limit = max(1.0, (avail - 1.5) / float(n_lines))
+                engine_pitch = min(engine_pitch, limit)
+        if engine_pitch >= size * 0.70:
+            return engine_pitch
     if cell.bbox and len(cell.bbox) == 4:
         cell_h = float(cell.bbox[3]) - float(cell.bbox[1])
         avail = cell_h - float(cell.pad_top or 0.0) - float(cell.pad_bottom or 0.0)
-        if avail > 0:
-            pitch = (avail - size) / (n_lines - 1)
-            # Exact 1em leading still renders small table glyphs without
-            # clipping; the old 1.05em floor fell back to 1.28em and
-            # overflowed fixed rows (last visual line crossed the border).
+        if avail > 0.0:
+            distributed = (avail - size) / (n_lines - 1)
+            pitch = min(distributed, size * 1.6)
             if size * 0.90 <= pitch <= size * 3.5:
                 return pitch
     return round(size * 1.15, 2)
@@ -562,6 +569,11 @@ def _line_spacing_plan(
     if delta > measured * 0.75:
         # A line box far wider than its text is not justification (synthetic
         # test payloads / broken bboxes); stretching spaces would split runs.
+        return 0, None
+    if delta > 0.0 and float(getattr(line, "baseline", 0.0) or 0.0) <= 0.0:
+        # OCR detector boxes are padded and systematically wider than the
+        # glyphs; positive tracking would stretch centered/left lines into huge
+        # letter/word gaps. Word's own alignment handles them naturally.
         return 0, None
     if delta < 0.0:
         spacing = min(-1, math.floor(delta * 20.0 / text_len))
@@ -1250,6 +1262,7 @@ def _fill_flow_cell(
             fit_limit = fitted
             size = fitted
     lines = cell_visual_lines(cell)
+    ocr_cell = any((run.text or "") == "\n" for run in (cell.runs or []))
     pitch = _cell_line_pitch(cell, len(lines), size)
     top_shift = 0.0
     if not rotated and cell.text_top_offset > 0.0:
@@ -1362,9 +1375,14 @@ def _fill_flow_cell(
                 has_native_runs = bool(cell.runs)
                 bold = spec.bold if has_native_runs else bool(spec.bold or cell.bold or header_bold)
                 italic = spec.italic if has_native_runs else bool(spec.italic or cell.italic)
-                run_size = _safe_size(spec.font_size, size) if has_native_runs else size
-                if fit_limit is not None and has_native_runs and run_size > fit_limit:
-                    run_size = fit_limit
+                if ocr_cell:
+                    run_size = size
+                elif has_native_runs:
+                    run_size = _safe_size(spec.font_size, size)
+                    if fit_limit is not None and run_size > fit_limit:
+                        run_size = fit_limit
+                else:
+                    run_size = size
                 _add_text_run(
                     paragraph,
                     text,
@@ -1393,7 +1411,6 @@ def _render_flow_table(
     if table_data is None or not table_data.rows:
         return
     rows = table_data.normalized()
-    n_rows = len(rows)
     n_cols = max(1, max(len(row) for row in rows))
     meta = table_data.cell_grid()
     native_meta = bool(meta)
@@ -1403,7 +1420,26 @@ def _render_flow_table(
             for row in meta
         ]
     else:
-        meta = [[_cell_from_plain(rows[r][c] if c < len(rows[r]) else "") for c in range(n_cols)] for r in range(n_rows)]
+        meta = [[_cell_from_plain(rows[r][c] if c < len(rows[r]) else "") for c in range(n_cols)] for r in range(len(rows))]
+    row_edges_source = [float(v) for v in table_data.row_edges]
+    # Grid detectors often produce a 2pt empty row for a double bottom rule;
+    # Word renders it as a solid black bar. Drop such trailing empty rows.
+    if meta and len(row_edges_source) == len(rows) + 1:
+        while len(rows) > 1:
+            last_index = len(rows) - 1
+            height = row_edges_source[last_index + 1] - row_edges_source[last_index]
+            last_cells = [
+                cell
+                for cell in meta[last_index]
+                if cell is not None and (cell.text or "").strip()
+            ]
+            if 0.0 <= height < 4.5 and not last_cells:
+                rows = rows[:-1]
+                meta = meta[:-1]
+                row_edges_source = row_edges_source[:-1]
+            else:
+                break
+    n_rows = len(rows)
 
     # Column widths from layout metadata; fall back to equal widths.
     table_w = float(block.bbox[2] - block.bbox[0]) if block.bbox[2] > block.bbox[0] else page_content_w
@@ -1467,8 +1503,8 @@ def _render_flow_table(
         if tr_pr.find(qn("w:cantSplit")) is None:
             tr_pr.append(OxmlElement("w:cantSplit"))
         row_edges = (
-            [float(v) for v in table_data.row_edges]
-            if len(table_data.row_edges) == n_rows + 1
+            row_edges_source
+            if len(row_edges_source) == n_rows + 1
             else []
         )
         if row_edges and all(row_edges[i + 1] > row_edges[i] for i in range(n_rows)):
@@ -2439,6 +2475,66 @@ def _group_flow_rows(items: list[tuple[Block, object]]) -> list[dict]:
     return rows
 
 
+def _flow_inline_image_ids(blocks: list[Block]) -> set[int]:
+    """Return ids of image blocks that are inline formulas inside a text row.
+
+    A stacked formula in the middle/end of a prose line (fraction, radical) is
+    rendered as a page-anchored picture at its exact coordinates instead of an
+    image paragraph; the surrounding editable text keeps its source baseline.
+    Display formulas don't overlap a text line vertically and stay in the flow.
+    """
+    text_lines = []
+    for block in blocks:
+        if block.kind == "image":
+            continue
+        for line in block.lines or []:
+            if line.text and line.text.strip():
+                x0, top, x1, bottom = (float(v) for v in line.bbox)
+                if x1 > x0 and bottom > top:
+                    text_lines.append(line)
+    inline: set[int] = set()
+    for block in blocks:
+        if block.kind != "image" or not (block.image and block.image.data):
+            continue
+        x0, top, x1, bottom = (float(v) for v in block.bbox)
+        if x1 <= x0 or bottom <= top:
+            continue
+        hits: list[tuple[object, float]] = []
+        for line in text_lines:
+            lx0, ltop, lx1, lbottom = (float(v) for v in line.bbox)
+            line_h = lbottom - ltop
+            if line_h <= 0.0:
+                continue
+            overlap = min(bottom, lbottom) - max(top, ltop)
+            if overlap < 0.45 * line_h:
+                continue
+            if x1 < lx0:
+                hgap = lx0 - x1
+            elif x0 > lx1:
+                hgap = x0 - lx1
+            else:
+                hgap = 0.0
+            if hgap > 24.0:
+                continue
+            hits.append((line, overlap / line_h))
+        if not hits:
+            continue
+        max_line_h = max(float(line.bbox[3]) - float(line.bbox[1]) for line, _ in hits)
+        if (bottom - top) > 4.5 * max_line_h:
+            continue
+        baselines = [
+            float(getattr(line, "baseline", 0.0) or 0.0) for line, _ in hits
+        ]
+        baselines = [value for value in baselines if value > 0.0]
+        if len(baselines) >= 2 and max(baselines) - min(baselines) > 3.0:
+            continue
+        tops = [round(float(line.bbox[1]), 1) for line, _ in hits]
+        if len(tops) >= 2 and max(tops) - min(tops) > 3.0:
+            continue
+        inline.add(id(block))
+    return inline
+
+
 def _render_flow_docx(doc: Document, out_path: str) -> str:
     """Geometry-faithful linear flow DOCX.
 
@@ -2469,6 +2565,7 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
 
     from .docx_layout import (
         TOC_LEADER_RE,
+        _anchor_picture,
         _block_textbox_xml,
         _line_stretch_amount,
         _measure_word_width,
@@ -3177,6 +3274,44 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                 left_indent = max(0.0, left_indent)
             elif is_justified:
                 right_indent = max(0.0, page_right - right_x - 0.75)
+                if marker and any(
+                    float(getattr(line, "baseline", 0.0) or 0.0) <= 0.0
+                    for line in lines
+                ):
+                    # OCR word widths can be a hair wider than Word's Arial
+                    # metrics; Word then justifies the first visual line by
+                    # compressing the bullet tab and shifting its text left.
+                    # Give the paragraph just enough right slack for the widest
+                    # natural line so only spaces expand.
+                    max_end = 0.0
+                    for index, line in enumerate(lines):
+                        specs = _line_specs(line, block)
+                        measured_text = "".join(spec.text or "" for spec in specs)
+                        if index == 0 and measured_text.lstrip().startswith(marker):
+                            measured_text = (
+                                measured_text.lstrip()[len(marker):].lstrip()
+                            )
+                        if not measured_text:
+                            continue
+                        width = _measure_word_width(
+                            measured_text,
+                            line.font_name or block.font_name or default_font,
+                            line.font_size or block.font_size or body_size,
+                            bool(line.bold or block.bold),
+                            bool(line.italic or block.italic),
+                        )
+                        if width is None:
+                            continue
+                        marker_x = float(getattr(line, "marker_body_x", 0.0) or 0.0)
+                        start_abs = (
+                            marker_x if index == 0 and marker_x > 0.0 else float(line.bbox[0])
+                        )
+                        max_end = max(max_end, start_abs + width)
+                    if max_end > 0.0:
+                        needed = max_end + 0.5
+                        boundary = page_right - right_indent
+                        if needed > boundary:
+                            right_indent = max(-12.0, page_right - needed)
             elif is_right:
                 left_indent = 0.0
                 right_indent = max(0.0, page_right - right_x - 0.75)
@@ -3622,7 +3757,32 @@ def _render_flow_docx(doc: Document, out_path: str) -> str:
                 prev_paragraph = paragraph
 
         page_blocks = _merge_flow_row_fragments(page.blocks)
+        inline_image_ids = _flow_inline_image_ids(page_blocks)
+        inline_anchor_index = 0
         for block in page_blocks:
+            if id(block) in inline_image_ids and block.image and block.image.data:
+                width_pt = max(1.0, float(block.bbox[2]) - float(block.bbox[0]))
+                height_pt = max(1.0, float(block.bbox[3]) - float(block.bbox[1]))
+                try:
+                    run = anchor_par.add_run()
+                    run.add_picture(
+                        BytesIO(block.image.data),
+                        width=Pt(width_pt),
+                        height=Pt(height_pt),
+                    )
+                    _anchor_picture(
+                        run,
+                        float(block.bbox[0]),
+                        float(block.bbox[1]),
+                        width_pt,
+                        height_pt,
+                        rel_height=600 + page_index * 1000 + inline_anchor_index,
+                        behind=False,
+                    )
+                    inline_anchor_index += 1
+                except Exception:
+                    pass
+                continue
             text = sanitize_text(block.text)
             if not (
                 block.kind == "bullet" and (block.marker or "")[:1].isdigit()

@@ -55,13 +55,39 @@ def _plan_doc() -> Document:
         number=2,
         width=595,
         height=842,
-        blocks=[Block(kind="paragraph", text="предупреждение коррупционных правонарушений; коррупции»; № 273-ФЗ", bbox=[0, 0, 10, 10])],
+        blocks=[
+            Block(
+                kind="paragraph",
+                text="предупреждение коррупционных правонарушений; коррупции»; № 273-ФЗ",
+                bbox=[0, 0, 10, 10],
+            ),
+            Block(kind="heading", text="2. Цели и задачи", bbox=[0, 0, 10, 10]),
+            *[
+                Block(kind="bullet", text="item", marker="•", bbox=[0, 0, 10, 10])
+                for _ in range(10)
+            ],
+        ],
     )
     page3 = Page(
         number=3,
         width=595,
         height=842,
-        blocks=[Block(kind="paragraph", text="оптимизация и конкретизация", bbox=[0, 0, 10, 10])],
+        blocks=[
+            Block(
+                kind="paragraph",
+                text="оптимизация и конкретизация",
+                bbox=[0, 0, 10, 10],
+            ),
+            Block(
+                kind="heading",
+                text="3. Ожидаемые результаты реализации Плана",
+                bbox=[0, 0, 10, 10],
+            ),
+            *[
+                Block(kind="bullet", text="item", marker="•", bbox=[0, 0, 10, 10])
+                for _ in range(12)
+            ],
+        ],
     )
     page4 = Page(
         number=4,
@@ -103,6 +129,10 @@ def _plan_doc() -> Document:
             ["18.", "Контроль", "декабрь", "Директор"],
         ]))],
     )
+    page1.blocks[0].text += (
+        " осуществляет директор школы повышение эффективности управления "
+        "работников, направленных должностными лицами школы"
+    )
     return Document(pages=[page1, page2, page3, page4, page5, page6])
 
 
@@ -137,7 +167,77 @@ def test_aerodynamics_checks_formula_images_and_background_blobs(tmp_path):
         blocks=[
             Block(kind="image", bbox=[240, 57, 369, 94], image=_tiny_png()),
             Block(kind="image", bbox=[247, 174, 369, 212], image=_tiny_png()),
-            Block(kind="paragraph", text="следовательно, Величина потребной скорости", bbox=[0, 0, 10, 10]),
+            Block(
+                kind="paragraph",
+                text="следовательно, Величина потребной скорости",
+                bbox=[0, 0, 10, 10],
+            ),
+        ],
+    )
+    doc.pages[3] = Page(
+        number=4,
+        width=595,
+        height=842,
+        blocks=[
+            Block(
+                kind="paragraph",
+                text="Решение. 1. Определим скорость полета",
+                bbox=[0, 0, 10, 10],
+            )
+        ],
+    )
+    doc.pages[5] = Page(
+        number=6,
+        width=595,
+        height=842,
+        blocks=[
+            Block(
+                kind="paragraph",
+                text="Интервал вторых режимов - это все скорости",
+                bbox=[0, 0, 10, 10],
+            ),
+            Block(kind="image", bbox=[71.8, 729.2, 134.3, 765.9], image=_tiny_png()),
+            Block(kind="image", bbox=[463.6, 729.2, 525.9, 765.9], image=_tiny_png()),
+        ],
+    )
+    doc.pages[6] = Page(
+        number=7,
+        width=595,
+        height=842,
+        blocks=[
+            Block(
+                kind="paragraph",
+                text="которой устанавливается равенство",
+                bbox=[0, 0, 10, 10],
+            ),
+            Block(
+                kind="paragraph",
+                text="Полет самолета на первых режимах выполняется",
+                bbox=[0, 0, 10, 10],
+            ),
+            Block(kind="image", bbox=[226.5, 90.3, 289.0, 128.6], image=_tiny_png()),
+        ],
+    )
+    doc.pages[7] = Page(
+        number=8,
+        width=595,
+        height=842,
+        blocks=[
+            Block(kind="paragraph", text="пропорционально", bbox=[0, 0, 10, 10]),
+            Block(kind="image", bbox=[158.2, 419.4, 182.7, 458.0], image=_tiny_png()),
+        ],
+    )
+    doc.pages[8] = Page(
+        number=9,
+        width=595,
+        height=842,
+        blocks=[
+            Block(
+                kind="paragraph",
+                text="Однако отношение для всех высот",
+                bbox=[0, 0, 10, 10],
+            ),
+            Block(kind="image", bbox=[192.1, 287.9, 211.5, 323.5], image=_tiny_png()),
         ],
     )
     assert module.check_aerodynamics(doc) == []

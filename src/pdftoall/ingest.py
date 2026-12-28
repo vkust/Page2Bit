@@ -1951,6 +1951,11 @@ def attach_word_positions(doc: Document, path: str) -> Document:
                 if not entries:
                     continue
                 spaces = [c for c in all_chars if not str(c.get("text", "")).strip()]
+                image_boxes = [
+                    tuple(float(v) for v in block.bbox)
+                    for block in target.blocks
+                    if block.kind == "image" and block.image and block.image.data
+                ]
                 per_line_chars: dict[int, list[dict]] = {
                     id(line): [] for line, _block in entries
                 }
@@ -1959,6 +1964,15 @@ def attach_word_positions(doc: Document, path: str) -> Document:
                         continue
                     cx = (float(ch["x0"]) + float(ch["x1"])) / 2.0
                     cy = (float(ch["top"]) + float(ch["bottom"])) / 2.0
+                    # Glyphs of a rendered inline formula live inside its image
+                    # block and are absent from the surrounding text line; keep
+                    # them out or the token/character comparison fails and the
+                    # line loses its exact word positions (and formula gap).
+                    if any(
+                        bx0 <= cx <= bx1 and by0 <= cy <= by1
+                        for bx0, by0, bx1, by1 in image_boxes
+                    ):
+                        continue
                     best_line: TextLine | None = None
                     best_dist = 1e9
                     for line, _block in entries:

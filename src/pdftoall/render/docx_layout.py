@@ -218,9 +218,30 @@ def _styled_runs_xml(
         if is_visual_line_break(run):
             pieces.append("<w:r><w:br/></w:r>")
             continue
+        text = run.text or ""
+        if "\n" in text or "\r" in text:
+            parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            for part_index, part in enumerate(parts):
+                if part_index > 0:
+                    pieces.append("<w:r><w:br/></w:r>")
+                if part:
+                    pieces.append(
+                        _run_xml(
+                            part,
+                            font=run.font_name or fallback_font,
+                            size=run.font_size or fallback_size,
+                            bold=run.bold,
+                            italic=run.italic,
+                            underline=run.underline,
+                            color=run.color or fallback_color,
+                            char_spacing=char_spacing,
+                            rise=run.rise,
+                        )
+                    )
+            continue
         pieces.append(
             _run_xml(
-                run.text,
+                text,
                 font=run.font_name or fallback_font,
                 size=run.font_size or fallback_size,
                 bold=run.bold,
@@ -1594,11 +1615,36 @@ def _table_xml(block: Block, body_size: float, default_font: str, *, page_has_ba
                     continue
                 if not row_meta[c].text and c < len(rows[r]) and rows[r][c]:
                     row_meta[c].text = rows[r][c]
+        # OCR grids often contain a 2pt empty trailing row for a double bottom
+        # border; at exact row height it renders as a thick dark band.
+        while n_rows > 1 and len(row_edges) == n_rows + 1:
+            last = n_rows - 1
+            height = row_edges[last + 1] - row_edges[last]
+            last_cells = meta[last] if last < len(meta) else []
+            has_text = any(
+                cell is not None and (cell.text or "").strip() for cell in last_cells
+            )
+            if 0.0 <= height < 4.5 and not has_text:
+                rows = rows[:-1]
+                meta = meta[:-1]
+                row_edges = row_edges[:-1]
+                n_rows -= 1
+            else:
+                break
+        row_hs = [max(1.0, row_edges[i + 1] - row_edges[i]) for i in range(n_rows)]
+        table_y = row_edges[0]
     else:
         meta = [
             [TableCell(text=rows[r][c] if c < len(rows[r]) else "") for c in range(n_cols)]
             for r in range(n_rows)
         ]
+    ocr_table = any(
+        (run.text or "") == "\n"
+        for row_meta in meta
+        for cell in row_meta
+        if cell is not None and cell.runs
+        for run in cell.runs
+    )
 
     # Map every grid slot to the cell origin that owns it (for merges).
     owner: list[list[tuple[int, int] | None]] = [[None] * n_cols for _ in range(n_rows)]
@@ -1752,7 +1798,7 @@ def _table_xml(block: Block, body_size: float, default_font: str, *, page_has_ba
                 text_dir_xml = '<w:textDirection w:val="tbRl"/>'
             v_align = (
                 "top"
-                if rotated_cell
+                if rotated_cell or (ocr_table and r > 0 and not cell.valign)
                 else (cell.valign if cell.valign in ("top", "center", "bottom") else "center")
             )
             tcpr = (
@@ -1825,7 +1871,16 @@ def _table_xml(block: Block, body_size: float, default_font: str, *, page_has_ba
 
 
 # --------------------------------------------------------------------------- anchored pictures
-def _anchor_picture(run, x: float, y: float, width: float, height: float, rel_height: int) -> None:
+def _anchor_picture(
+    run,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    rel_height: int,
+    *,
+    behind: bool = True,
+) -> None:
     drawing = run._r.find(qn("w:drawing"))
     if drawing is None:
         return
@@ -1835,8 +1890,8 @@ def _anchor_picture(run, x: float, y: float, width: float, height: float, rel_he
     anchor = parse_xml(
         (
             f'<wp:anchor {nsdecls("wp", "a", "pic", "r")} distT="0" distB="0" distL="0" distR="0" '
-            'simplePos="0" relativeHeight="{rel}" behindDoc="1" locked="0" layoutInCell="1" allowOverlap="1"/>'
-        ).format(rel=rel_height)
+            'simplePos="0" relativeHeight="{rel}" behindDoc="{behind}" locked="0" layoutInCell="1" allowOverlap="1"/>'
+        ).format(rel=rel_height, behind=1 if behind else 0)
     )
     simple_pos = parse_xml(f'<wp:simplePos {nsdecls("wp")} x="0" y="0"/>')
     anchor.append(simple_pos)

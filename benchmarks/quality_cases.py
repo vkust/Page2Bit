@@ -44,6 +44,12 @@ PLAN_FORBIDDEN = (
     "приема|",
     "школы|",
     "[специалист",
+    "отдельныхг",
+    "МАОУ СОш",
+    "осуществляетдиректор",
+    "ШКОЛЫ",
+    "эффективности у управления",
+    "работников,направленных",
 )
 PLAN_REQUIRED = (
     "предупреждение коррупционных правонарушений",
@@ -53,6 +59,10 @@ PLAN_REQUIRED = (
     "Четвертак О.В.",
     "Приказ № 306-А",
     "273-ФЗ",
+    "осуществляет директор школы",
+    "повышение эффективности управления",
+    "работников, направленных",
+    "должностными лицами школы",
 )
 
 
@@ -125,21 +135,101 @@ def check_aerodynamics(doc: Document) -> list[str]:
     for needle in ("следовательно", "Величина потребной скорости"):
         if needle not in page2_text:
             errors.append(f"page 2 prose missing: {needle!r}")
+    for page_number in (4, 6, 7, 8, 9):
+        if page_number > doc.page_count:
+            continue
+        text = page_plain_text(doc.pages[page_number - 1])
+        for forbidden in ("dVdV", "dNn"):
+            if forbidden in text:
+                errors.append(f"page {page_number}: broken formula text {forbidden!r}")
+    if doc.page_count >= 4:
+        page4 = doc.pages[3]
+        for block in page4.blocks:
+            if (block.text or "").strip() in ("V =", "V=") or (
+                block.kind == "heading" and (block.text or "").strip().startswith("V =")
+            ):
+                errors.append(f"page 4: assignment split from formula: {block.text!r}")
+    if doc.page_count >= 6:
+        page6 = doc.pages[5]
+        if "Интервал вторых режимов" not in page_plain_text(page6):
+            errors.append("page 6: inline formula line prose missing")
+        bottom_images = [
+            block
+            for block in _image_blocks(page6)
+            if block.bbox[1] > 700.0 and block.bbox[3] < 780.0
+        ]
+        if len(bottom_images) < 2:
+            errors.append(
+                f"page 6: expected 2 inline ratio images, got {len(bottom_images)}"
+            )
+    if doc.page_count >= 7:
+        page7 = doc.pages[6]
+        text7 = page_plain_text(page7)
+        if "которой устанавливается равенство" not in text7:
+            errors.append("page 7: prose before inline formula missing")
+        if "Полет самолета на первых режимах" not in text7:
+            errors.append("page 7: paragraph after inline formula merged/missing")
+        if not any(block.bbox[1] < 130.0 and block.bbox[3] < 140.0 for block in _image_blocks(page7)):
+            errors.append("page 7: inline ratio image missing")
+    if doc.page_count >= 8:
+        page8 = doc.pages[7]
+        if "пропорционально" not in page_plain_text(page8):
+            errors.append("page 8: inline radical line word missing")
+        if not any(
+            150.0 <= block.bbox[0] <= 170.0 and 410.0 <= block.bbox[1] <= 430.0
+            for block in _image_blocks(page8)
+        ):
+            errors.append("page 8: inline radical image missing")
+    if doc.page_count >= 9:
+        page9 = doc.pages[8]
+        text9 = page_plain_text(page9)
+        for needle in ("Однако отношение", "для всех высот"):
+            if needle not in text9:
+                errors.append(f"page 9: prose around inline formula missing: {needle!r}")
+        images9 = _image_blocks(page9)
+        if not any(180.0 <= block.bbox[0] <= 200.0 and 285.0 <= block.bbox[1] <= 300.0 for block in images9):
+            errors.append("page 9: inline fraction image missing")
     return errors
 
 
 def check_plan(doc: Document) -> list[str]:
     errors: list[str] = []
-    all_text = doc_plain_text(doc)
+    all_text = " ".join(doc_plain_text(doc).split())
     for token in PLAN_FORBIDDEN:
         if token in all_text:
             errors.append(f"garbled OCR token present: {token!r}")
     for needle in PLAN_REQUIRED:
-        if needle not in all_text:
-            errors.append(f"expected text missing: {needle!r}")
+        if needle in all_text:
+            continue
+        errors.append(f"expected text missing: {needle!r}")
     if doc.page_count < 6:
         errors.append(f"expected 6 pages, got {doc.page_count}")
         return errors
+
+    page2_bullets = [
+        block for block in doc.pages[1].blocks if block.kind == "bullet"
+    ]
+    if len(page2_bullets) < 10 or not all(block.marker == "•" for block in page2_bullets):
+        errors.append(
+            f"page 2: expected >=10 bullet blocks with marker, got {len(page2_bullets)}"
+        )
+    if not any(
+        block.kind == "heading" and (block.text or "").strip().startswith("2. Цели и задачи")
+        for block in doc.pages[1].blocks
+    ):
+        errors.append("page 2: numbered section heading 2. Цели и задачи missing/not heading")
+    page3_payload = doc.pages[2].blocks
+    page3_bullets = [block for block in page3_payload if block.kind == "bullet"]
+    if len(page3_bullets) < 12 or not all(block.marker == "•" for block in page3_bullets):
+        errors.append(
+            f"page 3: expected >=12 bullet blocks with marker, got {len(page3_bullets)}"
+        )
+    if not any(
+        block.kind == "heading"
+        and (block.text or "").strip().startswith("3. Ожидаемые результаты")
+        for block in page3_payload
+    ):
+        errors.append("page 3: numbered section heading 3. Ожидаемые результаты missing")
 
     items: set[int] = set()
     for page_number in (4, 5, 6):
@@ -158,6 +248,10 @@ def check_plan(doc: Document) -> list[str]:
                     if not cell or not cell.text:
                         continue
                     text = cell.text
+                    if "\n" in text and len(text.splitlines()) > 1 and cell.line_pitch <= 0:
+                        errors.append(
+                            f"page {page_number}: multiline cell without line pitch {text[:30]!r}"
+                        )
                     if any(ch in text for ch in "|[]"):
                         errors.append(
                             f"page {page_number}: border artifact in cell {text!r}"

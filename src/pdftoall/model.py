@@ -10,7 +10,7 @@ rich formatting/geometry used for layout-faithful rendering when an engine
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 BlockKind = Literal["heading", "paragraph", "bullet", "table", "caption", "image", "footer"]
@@ -72,8 +72,19 @@ def cell_visual_lines(cell: TableCell) -> list[list[TextRun]]:
                 if current:
                     lines.append(current)
                     current = []
-            elif run.text:
-                current.append(run)
+                continue
+            text = run.text or ""
+            if not text:
+                continue
+            # UniDoc OCR cells (and some adapters) encode visual line breaks as
+            # newline characters inside runs rather than spacer runs.
+            parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            for part_index, part in enumerate(parts):
+                if part_index > 0 and current:
+                    lines.append(current)
+                    current = []
+                if part:
+                    current.append(replace(run, text=part))
         if current:
             lines.append(current)
         if lines:
