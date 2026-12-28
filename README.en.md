@@ -15,7 +15,7 @@ server product: your document still travels.
 **Single engine (27.12.2026):** product parsing/OCR now uses only our Rust **UniDoc** engine
 (`unidoc-engine`, `pdftoall-document/1` JSON). Third-party `docling`/`marker` and the engine pack were
 removed; `auto` always selects UniDoc. The desktop app checks and downloads the UniDoc package (~41 MB,
-pinned SHA-256; currently UniDoc 0.2.4) on first launch into `%LOCALAPPDATA%\PdfToAll\unidoc`; the UI keeps only files,
+pinned SHA-256; currently UniDoc 0.2.5) on first launch into `%LOCALAPPDATA%\PdfToAll\unidoc`; the UI keeps only files,
 formats, DOCX mode and preview (bootstrap shows only during download/error). Python (`python`/`pdftoall-api`)
 is the local API, jobs and DOCX/XLSX/PPTX/MD renderers; Rust UniDoc only parses PDFs/scans/images into JSON.
 The 27.12.2026 work also fixes vector background blobs and exact formula blocks (`aerodynamics04.pdf`),
@@ -23,7 +23,7 @@ page-orientation/table-skew OCR (`plan.pdf`) and large multi-column routing (`Mi
 Design/plan: `docs/superpowers/specs/2026-12-27-single-engine-quality-design.md`,
 `docs/superpowers/plans/2026-12-27-*.md`.
 
-**Status:** v0.1.38 — product parsing/OCR uses only UniDoc with automatic installation of the pinned UniDoc 0.2.4 (see the block above); scan OCR no longer captures blue stamps/signatures or justified line fragments, tables are cleaned and aligned, OCR font sizes are closer to the source, flow DOCX avoids letter collisions, and the footer shows the live API version; DOCX defaults to layout-faithful output driven by PDF coordinates, while the editable
+**Status:** v0.1.38 — product parsing/OCR uses only UniDoc with automatic installation of the pinned UniDoc 0.2.5 (see the block above); scan OCR no longer captures blue stamps/signatures or justified line fragments, tables are cleaned and aligned, OCR font sizes are closer to the source, flow DOCX avoids letter collisions, and the footer shows the live API version; DOCX defaults to layout-faithful output driven by PDF coordinates, while the editable
 flow mode (`--docx-mode flow`) anchors lines to the source baseline and leading. Version 0.1.36 uses real
 PDF word x-positions in flow DOCX: uneven justification gaps, compressed spaces and nested indents are
 reproduced per word, superscript/subscript shifts are preserved, blocks with variable line pitch are split

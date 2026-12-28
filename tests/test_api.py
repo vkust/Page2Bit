@@ -404,7 +404,7 @@ def test_unidoc_pack_endpoints_install_health_remove(tmp_path, monkeypatch):
     assert status.status_code == 200
     data = status.json()
     assert data["installed"] is False
-    assert data["expected_version"] == "0.2.4"
+    assert data["expected_version"] == "0.2.5"
     assert data["update_available"] is False
     assert data["engines"]["unidoc"] is False
     assert client.get("/health").json()["engines"]["unidoc"] is False
@@ -413,11 +413,11 @@ def test_unidoc_pack_endpoints_install_health_remove(tmp_path, monkeypatch):
     assert installed.status_code == 200, installed.text
     data = installed.json()
     assert data["installed"] is True
-    assert data["version"] == "0.2.4"
+    assert data["version"] == "0.2.5"
     assert data["update_available"] is False
     assert data["engine_path"] == str(install_dir / "unidoc-engine.exe")
     assert data["engines"]["unidoc"] is True
-    assert (install_dir / "VERSION").read_text(encoding="utf-8").strip() == "0.2.4"
+    assert (install_dir / "VERSION").read_text(encoding="utf-8").strip() == "0.2.5"
     assert client.get("/health").json()["engines"]["unidoc"] is True
     assert client.get("/unidoc-pack").json()["installed"] is True
 
