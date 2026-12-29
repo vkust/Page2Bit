@@ -1,13 +1,15 @@
-# Build the frozen Windows executable and zip it.
+# Build the native Rust Windows executable and zip it.
 #
-#   pwsh packaging/build-windows.ps1 -Version 0.1.1
-#   pwsh packaging/build-windows.ps1 -Version 0.1.1 -OutputRoot "$env:TEMP\pdftoall-build"
+#   pwsh packaging/build-windows.ps1 -Version 0.1.43
+#   pwsh packaging/build-windows.ps1 -Version 0.1.43 -OutputRoot "$env:TEMP\pdftoall-build"
+#   powershell -File packaging/build-windows.ps1 -Version 0.1.43 -Triple x86_64-pc-windows-gnu
 #
-# Requires: pyinstaller (pip), Python 3.12 x64 on PATH.
+# Requires Rust (cargo/rustc) and Python 3 (for the license text collector).
 param(
     [string]$Version = "0.1.1",
     [string]$Arch = "x64",
-    [string]$OutputRoot = ""
+    [string]$OutputRoot = "",
+    [string]$Triple = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,57 +19,51 @@ if (-not $OutputRoot) { $OutputRoot = $root }
 $OutputRoot = (Resolve-Path -LiteralPath (New-Item -ItemType Directory -Force -Path $OutputRoot)).Path
 $buildDir = Join-Path $OutputRoot "build"
 $distDir = Join-Path $OutputRoot "dist"
-$workDir = Join-Path $buildDir "pyinstaller"
 $packageDir = Join-Path $distDir "packages"
-$exe = Join-Path $distDir "pdftoall/pdftoall.exe"
+$appDir = Join-Path $distDir "pdftoall"
+$exe = Join-Path $appDir "pdftoall.exe"
 
-Write-Host "== version $Version, $Arch =="
-# PyInstaller follows imports into optional neural engines if they happen to be
-# installed in the build venv, pulling torch/transformers (GBs) into the binary.
-$heavy = (python -c "import importlib.util as u; print(', '.join(m for m in ('torch', 'docling', 'marker', 'transformers') if u.find_spec(m)))").Trim()
-if ($heavy) { throw "build environment has optional neural packages ($heavy); use a clean venv with only runtime deps + pyinstaller" }
-Remove-Item -Recurse -Force $workDir, $distDir -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path $workDir, $packageDir | Out-Null
+if (-not $Triple) {
+    $rustc = Get-Command rustc -ErrorAction Stop
+    $Triple = (& $rustc.Source -vV | Select-String '^host:' | ForEach-Object { $_.Line.Split(':')[1].Trim() })
+}
+$exeSuffix = if ($Triple -match 'windows') { ".exe" } else { "" }
 
-# --collect-all is required for the .pptx/.docx templates and pdfminer cmaps:
-# without them the build succeeds and the program fails at runtime.
-python -m PyInstaller `
-    --noconfirm --clean --onedir --console `
-    --name pdftoall `
-    --paths src `
-    --collect-all pdfplumber `
-    --collect-all pdfminer `
-    --collect-all pptx `
-    --collect-all docx `
-    --collect-all openpyxl `
-    --collect-all fastapi `
-    --collect-all starlette `
-    --collect-all uvicorn `
-    --collect-all pydantic `
-    --hidden-import pdftoall.api `
-    --distpath $distDir --workpath $workDir --specpath $workDir `
-    packaging/pyinstaller_entry.py
-if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
+Write-Host "== version $Version, $Arch, $Triple =="
+Remove-Item -Recurse -Force $appDir, (Join-Path $buildDir "smoke") -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $packageDir, $appDir | Out-Null
+
+$cargo = Get-Command cargo -ErrorAction Stop
+& $cargo.Source build --release --locked -p pdftoall --bin pdftoall --target $Triple
+if ($LASTEXITCODE -ne 0) { throw "cargo build of pdftoall failed" }
+
+$targetBase = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
+$artifact = Join-Path (Join-Path (Join-Path $targetBase $Triple) "release") ("pdftoall" + $exeSuffix)
+if (-not (Test-Path $artifact)) { throw "cargo did not produce $artifact" }
+$artifactExe = Join-Path $appDir ("pdftoall" + $exeSuffix)
+Copy-Item $artifact $artifactExe -Force
+if ($exeSuffix -ne ".exe") {
+    Copy-Item $artifactExe $exe -Force
+}
 
 Write-Host "== smoke test =="
 $versionText = & $exe --version
-if ($LASTEXITCODE -ne 0) { throw "frozen binary does not start" }
+if ($LASTEXITCODE -ne 0) { throw "native binary does not start" }
 if ($versionText -notmatch [regex]::Escape($Version)) {
-    throw "frozen binary version mismatch: got '$versionText', expected $Version"
+    throw "binary version mismatch: got '$versionText', expected $Version"
 }
 Write-Host $versionText
-& $exe info samples/quarterly-review.pdf
-if ($LASTEXITCODE -ne 0) { throw "frozen binary cannot parse a PDF" }
+& $exe info docs/desktop.png | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "binary cannot inspect an image" }
 
 $smoke = Join-Path $buildDir "smoke"
-Remove-Item -Recurse -Force $smoke -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $smoke | Out-Null
-# Explicit native is the hidden diagnostic parser: the default auto engine
-# (UniDoc) is downloaded at desktop startup, not bundled into this smoke venv.
-& $exe convert samples/quarterly-review.pdf -e native -o $smoke
-if ($LASTEXITCODE -ne 0) { throw "frozen binary cannot convert a PDF" }
+# `-e native` embeds the image without needing the UniDoc engine pack; PDFs
+# and OCR use UniDoc, which the desktop app downloads automatically.
+& $exe convert docs/desktop.png -e native -o $smoke
+if ($LASTEXITCODE -ne 0) { throw "native binary cannot convert an image" }
 foreach ($fmt in @("docx", "pptx", "xlsx", "md")) {
-    $produced = Join-Path $smoke "quarterly-review.$fmt"
+    $produced = Join-Path $smoke "desktop.$fmt"
     if (-not (Test-Path $produced) -or (Get-Item $produced).Length -lt 1000) {
         throw "smoke conversion did not produce $fmt"
     }
@@ -86,18 +82,18 @@ try {
         } catch { }
         Start-Sleep -Milliseconds 250
     }
-    if (-not $healthy) { throw "frozen API server did not answer /health on port $servePort" }
+    if (-not $healthy) { throw "API server did not answer /health on port $servePort" }
 } finally {
     if ($serve -and -not $serve.HasExited) { Stop-Process -Id $serve.Id -Force -ErrorAction SilentlyContinue }
 }
 Write-Host "API smoke ok (pdftoall serve -> /health)"
 
-Copy-Item (Join-Path $root "packaging/WINDOWS-README.txt") (Join-Path $distDir "pdftoall/README.txt")
-Copy-Item (Join-Path $root "LICENSE") (Join-Path $distDir "pdftoall/LICENSE")
-& python (Join-Path $root "packaging/collect_licenses.py") --output (Join-Path $distDir "pdftoall/THIRD_PARTY_LICENSES.txt")
+Copy-Item (Join-Path $root "packaging/WINDOWS-README.txt") (Join-Path $appDir "README.txt")
+Copy-Item (Join-Path $root "LICENSE") (Join-Path $appDir "LICENSE")
+& python (Join-Path $root "packaging/collect_rust_licenses.py") --output (Join-Path $appDir "THIRD_PARTY_LICENSES.txt")
 if ($LASTEXITCODE -ne 0) { throw "license collection failed" }
 
 Write-Host "== archive =="
 $zip = Join-Path $packageDir "pdftoall-$Version-windows-$Arch.zip"
-Compress-Archive -Path (Join-Path $distDir "pdftoall") -DestinationPath $zip -Force
+Compress-Archive -Path $appDir -DestinationPath $zip -Force
 Get-ChildItem $packageDir | Format-Table Name, Length

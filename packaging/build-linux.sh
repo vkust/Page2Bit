@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Build the frozen binary and Linux packages (.deb, .rpm, .tar.gz).
+# Build the native Rust Linux binary and packages (.deb, .rpm, .tar.gz).
 #
-#   NFPM=/usr/local/bin/nfpm packaging/build-linux.sh 0.1.1
+#   NFPM=/usr/local/bin/nfpm packaging/build-linux.sh 0.1.43
 #
-# Requires: pyinstaller, nfpm (https://github.com/goreleaser/nfpm).
+# Requires Rust (cargo/rustc), Python 3 (license collector/nfpm render) and nfpm.
 # PDFTOALL_DIST_DIR / PDFTOALL_BUILD_DIR override output locations (default: inside repo).
 set -euo pipefail
 
@@ -15,50 +15,30 @@ BUILD="${PDFTOALL_BUILD_DIR:-$ROOT/build}"
 cd "$ROOT"
 
 echo "== version $VERSION, $(uname -m) =="
-# PyInstaller follows imports into optional neural engines if they happen to be
-# installed in the build venv, pulling torch/transformers (GBs) into the binary.
-HEAVY="$(python -c "import importlib.util as u; print(', '.join(m for m in ('torch', 'docling', 'marker', 'transformers') if u.find_spec(m)))")"
-if [ -n "$HEAVY" ]; then
-  echo "build environment has optional neural packages ($HEAVY); use a clean venv with only runtime deps + pyinstaller" >&2
-  exit 1
-fi
-rm -rf "$BUILD/pyinstaller" "$DIST" "$BUILD/smoke"
-mkdir -p "$DIST/packages" "$BUILD/smoke"
+rm -rf "$DIST" "$BUILD/smoke"
+mkdir -p "$DIST/packages" "$DIST/pdftoall" "$BUILD/smoke"
 
-# --collect-all: python-pptx/python-docx ship .pptx/.docx templates inside the
-# package; pdfminer ships cmap data. Missing any of them fails at runtime, not at
-# build time, so they are all collected explicitly.
-python -m PyInstaller \
-  --noconfirm --clean --onedir --console \
-  --name pdftoall \
-  --paths src \
-  --collect-all pdfplumber \
-  --collect-all pdfminer \
-  --collect-all pptx \
-  --collect-all docx \
-  --collect-all openpyxl \
-  --collect-all fastapi \
-  --collect-all starlette \
-  --collect-all uvicorn \
-  --collect-all pydantic \
-  --hidden-import pdftoall.api \
-  --distpath "$DIST" --workpath "$BUILD/pyinstaller" --specpath "$BUILD/pyinstaller" \
-  packaging/pyinstaller_entry.py
-
+cargo build --release --locked -p pdftoall --bin pdftoall
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+ARTIFACT="$TARGET_DIR/release/pdftoall"
+test -x "$ARTIFACT"
+cp "$ARTIFACT" "$DIST/pdftoall/pdftoall"
+chmod 755 "$DIST/pdftoall/pdftoall"
 BIN="$DIST/pdftoall/pdftoall"
+
 echo "== smoke test =="
 VERSION_TEXT="$("$BIN" --version)"
 echo "$VERSION_TEXT"
 case "$VERSION_TEXT" in
   *"$VERSION"*) ;;
-  *) echo "frozen binary version mismatch: got '$VERSION_TEXT', expected $VERSION" >&2; exit 1 ;;
+  *) echo "binary version mismatch: got '$VERSION_TEXT', expected '$VERSION'" >&2; exit 1 ;;
 esac
-"$BIN" info samples/quarterly-review.pdf
-# Explicit native is the hidden diagnostic parser: the default auto engine
-# (UniDoc) is downloaded at desktop startup, not bundled into this smoke venv.
-"$BIN" convert samples/quarterly-review.pdf -e native -o "$BUILD/smoke"
+"$BIN" info docs/desktop.png >/dev/null
+# `-e native` embeds the image without needing the UniDoc engine pack; PDFs
+# and OCR use UniDoc, which the desktop app downloads automatically.
+"$BIN" convert docs/desktop.png -e native -o "$BUILD/smoke"
 for fmt in docx pptx xlsx md; do
-  test -s "$BUILD/smoke/quarterly-review.$fmt"
+  test -s "$BUILD/smoke/desktop.$fmt"
 done
 echo "smoke conversion ok (docx, pptx, xlsx, md)"
 
@@ -84,10 +64,10 @@ fi
 echo "API smoke ok (pdftoall serve -> /health)"
 
 cp "$ROOT/LICENSE" "$DIST/pdftoall/LICENSE"
-python packaging/collect_licenses.py --output "$DIST/pdftoall/THIRD_PARTY_LICENSES.txt"
+python3 packaging/collect_rust_licenses.py --output "$DIST/pdftoall/THIRD_PARTY_LICENSES.txt"
 
 echo "== packages =="
-python packaging/render_nfpm.py "$VERSION" > "$DIST/packages/nfpm.yaml"
+python3 packaging/render_nfpm.py "$VERSION" > "$DIST/packages/nfpm.yaml"
 for fmt in deb rpm; do
   "$NFPM" package -f "$DIST/packages/nfpm.yaml" -p "$fmt" -t "$DIST/packages/"
 done

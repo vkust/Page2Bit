@@ -276,8 +276,8 @@ fn start_backend(preferred_port: Option<u16>) -> Result<(Option<Child>, u16), St
 fn stop_backend(state: &BackendProcess) {
     if let Ok(mut guard) = state.0.lock() {
         if let Some(mut child) = guard.child.take() {
-            // PyInstaller --onefile is a bootloader parent + Python child; kill the whole
-            // tree on Windows, otherwise the child keeps port 8765 alive after the app exits.
+            // The bundled Rust sidecar is a single process, but older installs used a
+            // PyInstaller bootloader + child; kill the whole tree so no child keeps the port.
             #[cfg(windows)]
             {
                 let pid = child.id().to_string();
@@ -327,12 +327,18 @@ fn api_port() -> u16 {
     active_api_port()
 }
 
+fn preferred_backend_port() -> Option<u16> {
+    std::env::var("PDFTOALL_API_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+}
+
 fn main() {
     log_line("starting PdfToAll desktop shell");
     let app = tauri::Builder::default()
         .setup(|app| {
             cleanup_legacy_ocr_dir();
-            let (child, error) = match start_backend(None) {
+            let (child, error) = match start_backend(preferred_backend_port()) {
                 Ok((child, _port)) => (child, None),
                 Err(err) => {
                     log_line(&format!("initial backend start failed: {err}"));

@@ -4,8 +4,8 @@
 Canonical version lives in src/pdftoall/__init__.py (`__version__`).
 pyproject.toml reads it dynamically, Tauri's tauri.conf.json omits `version`
 (Tauri falls back to Cargo.toml), and the man page carries no version.
-`--write` syncs Cargo.toml from the canonical value; `--check` validates all
-places (and an optional --tag expected value).
+`--write` syncs Cargo.toml / workspace Cargo.toml and lock files from the
+canonical value; `--check` validates all places (and an optional --tag value).
 """
 
 from __future__ import annotations
@@ -21,6 +21,8 @@ INIT = ROOT / "src" / "pdftoall" / "__init__.py"
 PYPROJECT = ROOT / "pyproject.toml"
 CARGO = ROOT / "desktop" / "src-tauri" / "Cargo.toml"
 CARGO_LOCK = ROOT / "desktop" / "src-tauri" / "Cargo.lock"
+WORKSPACE_CARGO = ROOT / "Cargo.toml"
+WORKSPACE_LOCK = ROOT / "Cargo.lock"
 TAURI_CONF = ROOT / "desktop" / "src-tauri" / "tauri.conf.json"
 MANPAGE = ROOT / "packaging" / "pdftoall.1"
 PACKAGE_JSON = ROOT / "desktop" / "package.json"
@@ -38,6 +40,14 @@ def cargo_version() -> str | None:
     return match.group(1) if match else None
 
 
+def workspace_version() -> str | None:
+    match = re.search(
+        r'(?ms)^\[workspace\.package\]\s*$.*?^version\s*=\s*"([^"]+)"',
+        WORKSPACE_CARGO.read_text(encoding="utf-8"),
+    )
+    return match.group(1) if match else None
+
+
 def cargo_lock_version() -> str | None:
     if not CARGO_LOCK.exists():
         return None
@@ -46,6 +56,18 @@ def cargo_lock_version() -> str | None:
         CARGO_LOCK.read_text(encoding="utf-8"),
     )
     return match.group(1) if match else None
+
+
+def workspace_lock_versions() -> dict[str, str]:
+    if not WORKSPACE_LOCK.exists():
+        return {}
+    text = WORKSPACE_LOCK.read_text(encoding="utf-8")
+    versions: dict[str, str] = {}
+    for name in ("pdftoall", "pdftoall-render"):
+        match = re.search(rf'(?ms)^name = "{re.escape(name)}"\s*$.*?^version = "([^"]+)"', text)
+        if match:
+            versions[name] = match.group(1)
+    return versions
 
 
 def write_cargo(version: str) -> None:
@@ -70,6 +92,27 @@ def write_cargo(version: str) -> None:
         if lock_count == 1:
             CARGO_LOCK.write_text(lock_new, encoding="utf-8")
 
+    workspace_text = WORKSPACE_CARGO.read_text(encoding="utf-8")
+    workspace_new, workspace_count = re.subn(
+        r'(?ms)(^\[workspace\.package\]\s*$.*?^version\s*=\s*")[^"]+(")',
+        rf"\g<1>{version}\g<2>",
+        workspace_text,
+        count=1,
+    )
+    if workspace_count != 1:
+        raise SystemExit(f"cannot find [workspace.package] version in {WORKSPACE_CARGO}")
+    WORKSPACE_CARGO.write_text(workspace_new, encoding="utf-8")
+    if WORKSPACE_LOCK.exists():
+        lock_text = WORKSPACE_LOCK.read_text(encoding="utf-8")
+        for name in ("pdftoall", "pdftoall-render"):
+            lock_text = re.sub(
+                rf'(?ms)(^name = "{re.escape(name)}"\s*$.*?^version = ")[^"]+(")',
+                rf"\g<1>{version}\g<2>",
+                lock_text,
+                count=1,
+            )
+        WORKSPACE_LOCK.write_text(lock_text, encoding="utf-8")
+
 
 def check(expected: str | None = None) -> list[str]:
     version = canonical_version()
@@ -80,6 +123,11 @@ def check(expected: str | None = None) -> list[str]:
         errors.append(f"Cargo.toml version '{cargo_version()}' != canonical '{version}'")
     if cargo_lock_version() is not None and cargo_lock_version() != version:
         errors.append(f"Cargo.lock pdftoall-desktop version '{cargo_lock_version()}' != canonical '{version}'")
+    if workspace_version() != version:
+        errors.append(f"workspace Cargo.toml version '{workspace_version()}' != canonical '{version}'")
+    for name, lock_version in workspace_lock_versions().items():
+        if lock_version != version:
+            errors.append(f"Cargo.lock {name} version '{lock_version}' != canonical '{version}'")
     pyproject = PYPROJECT.read_text(encoding="utf-8")
     project_block = pyproject.split("[project]", 1)[1].split("\n[", 1)[0] if "[project]" in pyproject else ""
     if re.search(r'^version\s*=', project_block, re.MULTILINE):

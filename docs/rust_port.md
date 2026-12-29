@@ -258,6 +258,58 @@
   Python-sidecar (`build-sidecar.ps1`/PyInstaller) — переключение sidecar на Rust-бинарник
   `pdftoall-api` и удаление Python-реализации планируются после приёмки паритета.
 
+## Сделано (пилот 6: desktop-sidecar на Rust, CI/версия)
+
+- `packaging/build-sidecar.ps1` теперь собирает Rust-sidecar:
+  `cargo build --release --locked -p pdftoall --bin pdftoall-api --target <triple>` и копирует
+  `pdftoall-api[.exe]` в `desktop/src-tauri/binaries/pdftoall-api-<triple>[.exe]`; проверяет
+  `--version`. Python/PyInstaller sidecar-сборка удалена.
+- `.github/workflows/release.yml` (job `desktop`): убраны setup-python/PyInstaller/`pip install
+  .[api]`; Rust-sidecar собирается `packaging/build-sidecar.ps1` до `tauri build`.
+- `.github/workflows/ci.yml`: добавлен job `rust` (ubuntu-latest: `cargo fmt --all -- --check`,
+  `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked
+  --workspace`; ставится `pkg-config`/`libssl-dev` для native-tls).
+- `packaging/version.py`: `--write`/`--check` синхронизируют и проверяют версию root
+  `Cargo.toml` (`[workspace.package].version`) и записи `pdftoall`/`pdftoall-render` в корневом
+  `Cargo.lock` (вместе с прежними `src/pdftoall/__init__.py`, `desktop/src-tauri/Cargo.toml`/
+  `Cargo.lock`). `python packaging/version.py --check` — `version ok: 0.1.43`.
+- `desktop/src-tauri/src/main.rs`: добавлен необязательный env-hook `PDFTOALL_API_PORT`
+  (предпочитаемый порт sidecar; без переменной поведение прежнее — 8765/8766–8799); комментарий
+  `stop_backend` обновлён под одиночный Rust-процесс (taskkill дерева сохранён для старых сборок).
+- Проверка запуском (локально, GNU-тулчейн + MinGW, установленное приложение 0.1.43 не трогалось):
+  `build-sidecar.ps1 -Triple x86_64-pc-windows-gnu` собрал `pdftoall-api-x86_64-pc-windows-gnu.exe`
+  (16 006 438 Б); Tauri debug-приложение собрано с этим sidecar; запуск с `PDFTOALL_API_PORT=18766`
+  поднял `pdftoall-api.exe` из `target/debug`, `/health` → `status=ok, version=0.1.43,
+  engines.native=true, engines.unidoc=true`, `/unidoc-pack` → `installed=true, version=0.2.8`;
+  закрытие окна (`CloseMainWindow`) завершило и desktop, и sidecar, порт 18766 освободился.
+  Принудительное `Stop-Process` без штатного выхода оставляет sidecar (как и раньше для PyInstaller).
+- Релизные NSIS/MSI локально с Rust-sidecar не пересобирались (на машине запущено установленное
+  приложение 0.1.43); workflow обновлён, сборка проверится на CI. Портативные zip/CLI-пакеты
+  (`build-windows.ps1`/`build-linux.sh`) пока собираются из Python до удаления Python-реализации.
+
+## Сделано (пилот 7: портативные CLI-сборки на Rust)
+
+- `packaging/build-windows.ps1` собирает Rust-бинарник `pdftoall.exe` (`cargo build --release
+  --locked -p pdftoall --bin pdftoall --target <triple>`) вместо PyInstaller `--onedir`;
+  смоук: `--version`, `info docs/desktop.png`, конвертация изображения `-e native` во все
+  4 формата (PDF/OCR требуют UniDoc, который десктоп-приложение ставит автоматически),
+  `pdftoall serve --port 18765` → `/health`; в zip кладутся `pdftoall.exe`, `README.txt`,
+  `LICENSE`, `THIRD_PARTY_LICENSES.txt` (Rust-крейты).
+- `packaging/build-linux.sh` аналогично собирает `target/release/pdftoall`, копирует в
+  `dist/pdftoall/pdftoall`, тот же image-смоук и API-смоук, лицензии Rust-крейтов, затем
+  `nfpm` (deb/rpm) и tar.gz.
+- Новый `packaging/collect_rust_licenses.py`: обходит граф зависимостей workspace через
+  `cargo metadata --locked`, читает LICENSE*/NOTICE* из registry-исходников (fallback — SPDX
+  expression), детерминированно пишет `THIRD_PARTY_LICENSES.txt` (локально 72 696 Б, 131 крейт).
+- `.github/workflows/release.yml`: в jobs `linux`/`windows` добавлен Rust toolchain; убраны
+  `pip install pyinstaller` и `pip install -e ".[api]"`; на Linux добавлены `pkg-config`/
+  `libssl-dev` для native-tls; Python остаётся только для `version.py`, сборщика лицензий и
+  `render_nfpm.py`.
+- Проверено локально (GNU-тулчейн, `-OutputRoot` в temp): `build-windows.ps1 -Version 0.1.43
+  -Triple x86_64-pc-windows-gnu` → `pdftoall.exe` 16 006 388 Б, image-смоук (docx/pptx/xlsx/md),
+  API-смоук, zip `pdftoall-0.1.43-windows-x64.zip` — 5 329 112 Б (вместо ~47 МБ PyInstaller).
+- `README.md`/`README.en.md`/`desktop/README.md` обновлены под Rust-sidecar и Rust-сборки.
+
 ## Ограничения пилота
 
 - `native`-парсер (`ingest.py`, pdfplumber) остаётся в Python как диагностический. В Rust для
@@ -285,8 +337,13 @@
   `Content-Type`/`Content-Disposition` и коды ответов проверены сквозным тестом. Сервер
   однопоточный по соединению (один запрос на соединение, `Connection: close`), без TLS и
   access-логов uvicorn.
-- Rust-CLI: `pdftoall-api` работает как алиас CLI (`--version`, `serve`); sidecar-сборка
-  Tauri пока собирает Python `pdftoall-api.exe`, переключение — следующий шаг.
+- Rust-CLI/упаковка: `build-sidecar.ps1`, `build-windows.ps1` и `build-linux.sh` теперь собирают
+  Rust-бинарники; Python в build-скриптах остался только для `version.py`, `collect_rust_licenses.py`
+  и `render_nfpm.py`. Linux-скрипт локально на Windows не запускался (проверен на CI/Ubuntu и
+  синтаксически), релизные NSIS/MSI/пакеты с Rust-бинарниками ещё не публиковались.
+- Portable Rust CLI, как и раньше Python CLI без десктопа, для PDF/OCR требует установленный
+  UniDoc-пакет (`auto` без него возвращает понятную ошибку); `-e native` для изображений работает
+  без UniDoc, а для PDF в Rust использует UniDoc-пайплайн.
 
 ## Команды
 
@@ -306,11 +363,10 @@ cargo test
 
 ## Следующие шаги
 
-1. Переключить desktop-sidecar и сборку установщиков на Rust-бинарник `pdftoall-api` (`packaging/
-   build-sidecar.ps1`, CI/release workflow, `desktop/src-tauri/binaries`), проверить установленный
-   NSIS/MSI с Rust-sidecar; после приёмки удалить Python-реализацию рендереров/API/CLI/jobs из
-   поставки.
+1. Собрать релизные артефакты с Rust-бинарниками (NSIS/MSI + Windows zip + Linux deb/rpm/tar.gz),
+   проверить установку на чистой машине; затем решить вопрос удаления Python-реализации
+   рендереров/API/CLI/jobs из поставки (сейчас Python остаётся эталоном и набором parity-тестов).
 2. Портировать `attach_word_positions` (извлечение символов/word boxes из текстового слоя PDF) или
    получать word boxes из UniDoc, чтобы UniDoc-flow на цифровых PDF совпадал с Python.
-3. Добавить cross-language parity-тест в CI (Rust CLI/API vs Python на samples/корпусе), решить
-   судьбу `native`/`ingest.py` (диагностический парсер) и `detect()` на pdfplumber.
+3. Решить судьбу `native`/`ingest.py` (диагностический парсер) и `detect()` на pdfplumber; включить
+   `crates/pdftoall/scripts/parity_check.py` в CI как отдельный job с UniDoc-бинарником.

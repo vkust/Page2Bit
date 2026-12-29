@@ -112,7 +112,7 @@ UniDoc извлекает растровые изображения и ренд�
 ## Архитектура
 
 ```
-PDF/изображение ──▶ UniDoc (Rust) ──▶ JSON pdftoall-document/1 ──▶ Document ──▶ Рендереры (Python) ──▶ .docx/.pptx/.xlsx/.md
+PDF/изображение ──▶ UniDoc (Rust) ──▶ JSON pdftoall-document/1 ──▶ Document ──▶ Рендереры (Rust-порт; Python-эталон) ──▶ .docx/.pptx/.xlsx/.md
 ```
 
 Модель документа — контракт продукта; рендереры получают готовый `Document` и работают одинаково для цифровых PDF, сканов и изображений. UniDoc — единственный продуктовый движок разбора/OCR; `native` (pdfplumber) остаётся скрытым диагностическим/тестовым парсером.
@@ -163,7 +163,7 @@ curl -X DELETE http://127.0.0.1:8765/jobs/<id>      # удалить задан�
 ![PdfToAll Desktop](docs/desktop.png)
 
 В `desktop/` — окно Tauri 2 со статическим офлайн-фронтендом (`desktop/web`): drag&drop PDF/изображений, пакетная очередь, выбор форматов и режима DOCX, прогресс/отмена через `/jobs`, предпросмотр исходного PDF/изображения (pdf.js) и результата (DOCX — layout-рендерер и docx-preview для flow, XLSX — стилевой рендерер по OOXML с SheetJS fallback, PPTX — визуальный рендерер слайдов, Markdown — `markdown-preview.js`), сохранение через нативный диалог Windows. Выбора движка и ручных установок в UI нет.
-Установщик (~48 МБ) содержит API-sidecar на Python; при первом запуске приложение автоматически проверяет `%LOCALAPPDATA%\PdfToAll\unidoc` и скачивает/обновляет UniDoc-пакет (~41 МБ, SHA-256 закреплён), показывая ненавязчивый статус; при ошибке сети появляется кнопка «Повторить». После установки всё работает офлайн. NSIS-uninstaller очищает `unidoc` и legacy-каталог `engines`. `auto` и UI всегда используют UniDoc; `native` остаётся только явной диагностикой в CLI/API.
+Установщик содержит Rust API-sidecar (`crates/pdftoall`, бинарник `pdftoall-api`); при первом запуске приложение автоматически проверяет `%LOCALAPPDATA%\PdfToAll\unidoc` и скачивает/обновляет UniDoc-пакет (~41 МБ, SHA-256 закреплён), показывая ненавязчивый статус; при ошибке сети появляется кнопка «Повторить». После установки всё работает офлайн. NSIS-uninstaller очищает `unidoc` и legacy-каталог `engines`. `auto` и UI всегда используют UniDoc; `native` остаётся только явной диагностикой в CLI/API.
 
 ```bash
 cd desktop

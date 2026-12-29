@@ -20,15 +20,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils
-          python -m pip install --upgrade pip
-          python -m pip install pyinstaller
-          python -m pip install -e ".[api]"
+          sudo apt-get install -y --no-install-recommends binutils pkg-config libssl-dev
 
       - name: Install nfpm
         run: |
@@ -60,13 +57,7 @@ jobs:
         with:
           python-version: "3.12"
           architecture: x64
-          cache: pip
-
-      - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install pyinstaller
-          python -m pip install -e ".[api]"
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Build portable zip
         run: pwsh -File packaging/build-windows.ps1 -Version "$env:GITHUB_REF_NAME".TrimStart("v")
@@ -81,10 +72,6 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -92,13 +79,7 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Python API build deps
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install pyinstaller
-          python -m pip install -e ".[api]"
-
-      - name: Build API sidecar
+      - name: Build API sidecar (Rust)
         shell: pwsh
         run: pwsh -File packaging/build-sidecar.ps1 -Triple x86_64-pc-windows-msvc
 

@@ -24,6 +24,11 @@ the project itself is MIT (see LICENSE).
 Windows SmartScreen may warn about an unsigned executable: the build is not
 code-signed yet. "More info" -> "Run anyway", or build from source.
 
+PDF and OCR conversion requires the UniDoc engine pack (the desktop app downloads it
+automatically on first launch); install the unidoc-engine binary on PATH or set
+UNIDOC_ENGINE_BIN/PdfToAll\unidoc directory for the portable CLI. Image inputs support
+`-e native` without UniDoc.
+
 Everything runs locally: no network access, no uploads, no telemetry.
 
 Source and issues: https://github.com/vkust/PdfToAll

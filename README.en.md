@@ -16,8 +16,9 @@ server product: your document still travels.
 (`unidoc-engine`, `pdftoall-document/1` JSON). Third-party `docling`/`marker` and the engine pack were
 removed; `auto` always selects UniDoc. The desktop app checks and downloads the UniDoc package (~41 MB,
 pinned SHA-256; currently UniDoc 0.2.8) on first launch into `%LOCALAPPDATA%\PdfToAll\unidoc`; the UI keeps only files,
-formats, DOCX mode and preview (bootstrap shows only during download/error). Python (`python`/`pdftoall-api`)
-is the local API, jobs and DOCX/XLSX/PPTX/MD renderers; Rust UniDoc only parses PDFs/scans/images into JSON.
+formats, DOCX mode and preview (bootstrap shows only during download/error). The desktop API sidecar is a
+Rust binary (`crates/pdftoall`: local API, jobs, DOCX/XLSX/PPTX/MD renderers, CLI); Rust UniDoc parses
+PDFs/scans/images into JSON (the Python implementation stays as the reference while the port is in progress).
 The 27.12.2026 work also fixes vector background blobs and exact formula blocks (`aerodynamics04.pdf`),
 page-orientation/table-skew OCR (`plan.pdf`) and large multi-column routing (`Mir_Arktici_V-2.pdf`).
 Design/plan: `docs/superpowers/specs/2026-12-27-single-engine-quality-design.md`,
@@ -131,7 +132,7 @@ at cell borders remain; stacked inline formulas (fractions, radicals) are anchor
 ## Architecture
 
 ```
-PDF/image ──▶ UniDoc (Rust) ──▶ pdftoall-document/1 JSON ──▶ Document ──▶ Renderers (Python) ──▶ .docx/.pptx/.xlsx/.md
+PDF/image ──▶ UniDoc (Rust) ──▶ pdftoall-document/1 JSON ──▶ Document ──▶ Renderers (Rust port; Python reference) ──▶ .docx/.pptx/.xlsx/.md
 ```
 
 The model is the product's contract; renderers consume `Document` identically for digital PDFs, scans and
@@ -187,7 +188,7 @@ batch queue, format and DOCX-mode selection, progress/cancel via `/jobs`, source
 and result preview (DOCX layout renderer + docx-preview for flow, XLSX OOXML style renderer with SheetJS
 fallback, visual PPTX slide renderer, offline `markdown-preview.js`), saving via the native Windows dialog.
 There is no engine selector and no manual engine-install buttons.
-The installer (~48 MB) bundles the Python API sidecar; on first launch the app checks
+The installer bundles the Rust API sidecar (`crates/pdftoall`, binary `pdftoall-api`); on first launch the app checks
 `%LOCALAPPDATA%\PdfToAll\unidoc` and automatically downloads/updates the UniDoc package (~41 MB, pinned
 SHA-256) with a small status message; on network failure a Retry button appears. Everything works offline
 afterwards; the NSIS uninstaller removes `unidoc` and the legacy `engines` folder. `auto` and the UI always
