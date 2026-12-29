@@ -4,6 +4,95 @@
 PdfToAll. Читай целиком перед первой правкой: здесь то, что уже проверено запуском, и то, что
 выглядит рабочим, но не проверено.
 
+## 29.12.2026 — случайные PDF из интернета: UniDoc 0.2.8 и PdfToAll 0.1.43
+
+**Корпус (скачан в `%TEMP%\\opencode\\random-pdfs`, не коммитился):**
+`dummy.pdf` (W3C, 1 стр., 14 симв.), `drylab.pdf` (css4.pub/newsletter, 3 стр., две колонки + фото + списки),
+`somatosensory.pdf` (css4.pub/textbook, 4 стр., колонки + сайдбар + рисунки), `arxiv_gan.pdf`
+(arXiv 1406.2661, 9 стр.), `arxiv_cot.pdf` (arXiv 2201.11903, 43 стр.), `irs_f1040.pdf` (IRS Form 1040
+2026, 2 стр., много mixed-size полей), `scan_20170312.pdf` (Wikimedia Commons Scan2Net, 17 стр., 0 текста,
+старая орфография). Прогон: `%TEMP%\\opencode\\run_random_corpus.py` (parse через UniDoc + flow/layout DOCX,
+PPTX, XLSX, MD), артефакты в `%TEMP%\\opencode\\random-pdfs-out` (Word COM PDF-экспорты, cmp-страницы,
+`summary.json`); финальные live-артефакты — `%TEMP%\\opencode\\live-0143-output`.
+
+**Найдено и исправлено (UniDoc 0.2.8, `crates/unidoc-layout/src/lines.rs`):**
+- **Строки по origin baseline.** `build_rows` кластеризовал строки по нижней границе loose-bbox; на плотном
+  наборе (loose-бокс 14 pt при интерлиньяже 13.2 pt) и рядом с сайдбаром (базовые линии сдвинуты на 6.7 pt)
+  строки каскадно сливались в одну и символы перемешивались столбцами: на `somatosensory.pdf` стр. 1 абзац
+  превращался в `OacufTaaenbshucpodeaertubossrttooree...`, на `irs_f1040.pdf` шапка — в `UDep.aSrtm.eInnt...`.
+  Теперь строки группируются по origin baseline глифа (`PdfChar.baseline`, fallback на bottom только при
+  `baseline<=0` — синтетические тесты); `inside_band` применяется только к глифам без origin; `merge_floating_rows`
+  ограничивает дистанцию по меньшему кеглю (24pt «1040» больше не проглатывает 6pt «Department of the Treasury…»);
+  добавлен `merge_script_rows`, возвращающий верхние/нижние индексы (сноска `1` после `FROM WIKIBOOKS`,
+  математические экспоненты) к базовой строке по кеглю `0.5..0.85`, baseline ≤ `0.75 * размер индекса`
+  (`ROW_SCRIPT_TOLERANCE` 0.55→0.75) и горизонтальной близости.
+- **Разреженные колонки.** На `drylab.pdf` (две колонки по ~10 строк) центроидная coverage давала ~2 центра
+  на 1pt-бин и в gutter, и в колонках, поэтому `detect_column_gutters` не находил gutter, и колонки
+  склеивались (`It'sthe 2.05 MNOK loan…`). Добавлен fallback: если центроидный поиск не нашёл ни одного
+  gutter, coverage считается по занятости строк — для каждого ряда объединяются интервалы глифов и
+  увеличиваются бины, покрытые рядом; fallback включается только при пустом результате основного метода,
+  поэтому `02_two_column` и обычные страницы не затронуты (проверка: интервальный gutter для `02_two_column`
+  шире и ломал порог `0.8*width` в `lines_from_rows` — оставлен центроидный приоритет).
+- **Регрессии/тесты:** +4 теста в `crates/unidoc-layout/tests/lines.rs`
+  (`origin_baselines_keep_overlapping_loose_boxes_and_sidebars_separate`,
+  `large_display_row_does_not_swallow_small_text_row_inside_its_band`,
+  `superscript_marker_joins_adjacent_base_line`, `sparse_two_column_gutter_uses_row_occupancy_fallback`);
+  `cargo test --workspace --locked` — **317 passed**; fmt/clippy чистые.
+- **Результат на корпусе:** `somatosensory.pdf` — абзацы и сайдбар читаются раздельно, сноска `1` на строке,
+  порядок колонок левая→правая; `irs_f1040.pdf` — шапка «Department…» отдельно, затем «1040 U.S. Individual
+  Income Tax Return 2026…»; `drylab.pdf` — колонки разделены, текст `It's been a while…` / `New capital…`
+  / `the 2.05 MNOK loan…` / `New owners…` идёт в правильном порядке; `dummy.pdf` flow/layout 1/1 стр.
+  MAD 0.01/0.03; `arxiv_gan` layout 9/9 стр. MAD 8.41/9.47/8.69/6.27/8.70/5.33/9.78/10.26/6.13;
+  `arxiv_cot` layout 43/43 стр. (выборочно MAD 6.19/12.88/11.22/9.38/6.98/9.05/2.27/4.20);
+  `somatosensory` layout 4/4 стр. MAD 13.25/12.63/16.36/9.62.
+
+**Релиз UniDoc 0.2.8:** коммиты `d06319d` (fix), `8d767b4` (release); CI main `52416977997` success,
+CI tag `52416983393` success, Release `52416983372` success; asset
+`unidoc-engine-0.2.8-windows-x64.zip` — **43 576 185 Б**, SHA-256
+`dfd9d8479bbe399b5fbf69e776b27e873cc8cf4ad9c1cc7ed2dd6ca1670f7e00`.
+
+**PdfToAll 0.1.43:** коммит `79884fb` (release/pin/docs); `UNIDOC_PACK_VERSION="0.2.8"`, URL `v0.2.8`,
+SHA `dfd9d847…`; тесты `test_api.py`/`test_unidoc_pack.py` обновлены; `pytest` — **245 passed, 5 skipped**;
+`ruff`, `node --check`, `version.py --check` (0.1.43) чистые; release workflow `52418869510` success,
+CI main `52418863660` success. Ассеты v0.1.43: `PdfToAll_0.1.43_x64-setup.exe` 48 874 291 Б (SHA-256
+`f04be70433fb7ec3cebeb0413fb3f9a9383b491eac83fc5d1d367f0d4c8209fb`), `PdfToAll_0.1.43_x64_en-US.msi`
+50 098 176 Б (SHA-256 `4e2621546f491d32e868e4f75e9332f42190f4ec5a94c45b8aac897777b41c2a`), windows zip
+47 224 829 Б (`be1e2ceb3e498ff0c793f1373d313b31b853c41905a62ef90e5d585a75cc7006`), `.deb` 63 677 542 Б
+(`379bfe03cdd0273d42638d0d89341552dbf7781f12919b8293c794b5869bc2a3`), `.rpm` 63 771 266 Б
+(`c6a84f2deec9505cf45c0719548d0d6808d9b67ba12cb5085a10a862f9ae48eb`), `.tar.gz` 62 481 272 Б
+(`9c5fe9852ab2724902777640879308fe1cf43395f7fdb8ed8d1c87d0639325f7`), `SHA256SUMS.txt` 579 Б.
+**Live (29.12.2026):** установлен NSIS 0.1.43 (`/S`, SHA-256 совпал), exe 0.1.43; при запуске UniDoc
+автообновился 0.2.7→**0.2.8** (`/unidoc-pack` `installed=true, version=0.2.8, update_available=false`,
+`VERSION=0.2.8`), `/health` `0.1.43` (`native:true, unidoc:true`); `/convert` установленным API:
+`somatosensory.pdf` flow 1.33 с / 437 172 Б, layout 0.22 с / 438 727 Б; `irs_f1040.pdf` flow 2.14 с /
+120 580 Б (текст шапки без `UDep…`); `drylab.pdf` flow 1.42 с / 7 144 594 Б (колонки раздельны);
+Word COM-экспорт live-файлов: `somatosensory` flow 8 стр. vs 4, layout 4/4; `irs_f1040` flow 4 vs 2;
+`drylab` flow 6 vs 3; приложение закрыто, порты 8765/9223 свободны.
+
+**Что осталось (найдено этим прогоном, не исправлялось):**
+- **Layout смешанных форм (`irs_f1040.pdf` стр. 1):** `_block_textbox_xml` кладёт все строки блока в один
+  VML-textbox; `line_h` берётся по доминирующему run (7pt), а в строке есть run 24/20/12pt (`1040`, `2026`,
+  `U.S. Individual…`), поэтому крупные глифы перекрывают соседние строки; горизонтальные поля внутри строки
+  склеены пробелами вместо позиций. Страниц 2/2, но визуально не совпадает (MAD 25.96/22.32); нужно
+  позиционировать сегменты/строки раздельно (или разбивать строки по смене кегля/полям).
+- **Обтекание рисунка (`arxiv_cot.pdf` стр. 2):** одноколоночный текст обтекает рисунок справа (зазор
+  8–21pt, постоянного gutter нет); левые строки и легенда/подпись рисунка склеиваются в полноширинные
+  строки, layout/flow накладывают подпись на текст (MAD flow 23.61 / layout 12.88 на стр. 2; layout 43/43,
+  flow 48/43). Нужна локальная сегментация wrap-области.
+- **Flow на многоколоночных/плавающих страницах:** page count растёт (`somatosensory` 8/4, `drylab` 6/3,
+  `irs_f1040` 4/2, `arxiv_gan` 14/9, `arxiv_cot` 48/43); одинаковые по y фрагменты разных колонок
+  склеиваются в абзац с табом (`New capital: … \t Suzanne Bolstad…` в `drylab`), правый сайдбар уходит
+  после высокой левой картинки. Layout во всех файлах сохраняет число страниц (4/4, 3/3, 2/2, 9/9, 43/43).
+- **Размер медиа:** `drylab` 3 стр. 1.3 МБ PDF → DOCX 7.1 МБ (4 PNG: 3.84 МБ + 3.31 МБ + 0.66 МБ + 2 КБ;
+  фото перекодированы в PNG вместо сохранения JPEG), MD 10.4 МБ из-за base64. Нужно сохранять исходные
+  JPEG-байты, где возможно.
+- **Повёрнутый штамп arXiv** (`arXiv:1406.2661v1 [stat.ML] 10 Jun 2014`) на `arxiv_gan.pdf` стр. 1 не
+  попадает в вывод (rotated-глифы игнорируются и не становятся image-блоком); минорно.
+- **OCR старой книги (`scan_20170312.pdf`, 17 стр., 0 текста):** 51 с release / 173 с debug, 24 566 симв.,
+  4 таблицы, фон на стр. 1–4; но 106 «заголовков» и 105 «bullet» — шумная классификация, первая страница
+  (`й`, `M3607-2 %2`, `АЗАТЕЛЬНОЕ КОРМЛЕНИЕ`) читается плохо; старая орфография/низкое качество — OCR
+  по-прежнему ограничен.
+
 ## 29.12.2026 — предпросмотр flow-DOCX: трекинг и табуляция (PdfToAll 0.1.42)
 
 **Проблема:** встроенный предпросмотр flow-DOCX (`docx-preview`) игнорировал межсимвольный трекинг
@@ -823,7 +912,7 @@ false. Uninstaller NSIS (`installer-hooks.nsh`, `NSIS_HOOK_PREUNINSTALL`) уда
 (FastAPI) + десктоп-оболочка на Tauri 2 (`desktop/`). Лицензия MIT, третьи стороны — см. `docs/licensing.md`.
 
 Репозиторий: https://github.com/vkust/PdfToAll (публичный). Ветка `main`, релизы по тегам `v*`.
-Текущая версия `0.1.42` (UniDoc 0.2.7); релиз v0.1.36 опубликован с `.deb` (63 705 614 Б), `.rpm` (63 803 469 Б),
+Текущая версия `0.1.43` (UniDoc 0.2.8); релиз v0.1.36 опубликован с `.deb` (63 705 614 Б), `.rpm` (63 803 469 Б),
 `.tar.gz` (62 504 706 Б), windows `.zip` (47 249 212 Б), `PdfToAll_0.1.36_x64-setup.exe` (48 930 906 Б),
 `PdfToAll_0.1.36_x64_en-US.msi` (50 163 712 Б), `SHA256SUMS.txt` (579 Б) и
 **OCR engine pack 1.0.13** (`pdftoall-engines-1.0.13-windows-x64.zip`, 1 812 667 435 Б, SHA-256
