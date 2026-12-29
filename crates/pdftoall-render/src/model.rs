@@ -224,7 +224,7 @@ pub fn sanitize_text(text: &str) -> String {
         .collect()
 }
 
-fn is_visual_line_break(run: &TextRun) -> bool {
+pub fn is_visual_line_break(run: &TextRun) -> bool {
     run.text == " "
         && run.font_name.is_empty()
         && run.font_size == 0.0
