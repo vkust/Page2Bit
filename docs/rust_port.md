@@ -19,8 +19,8 @@
     слияние OCR-фрагментов в визуальные строки и абзацы, склейка переносов, маркированные/
     нумерованные пункты, табуляция разнесённых фрагментов (`tab_stop`), `first_line_indent`,
     `justify`, слияние заголовка-продолжения и вертикальные интервалы `space_before/after`;
-  - `src/main.rs` — CLI `pdftoall-render [markdown|xlsx] <document.json> <output>` (2-аргументный
-    вызов определяет формат по расширению `.xlsx`, иначе Markdown).
+  - `src/main.rs` — CLI `pdftoall-render [markdown|xlsx|pptx] <document.json> <output>` (2-аргументный
+    вызов определяет формат по расширению `.xlsx`/`.pptx`, иначе Markdown).
 - Тесты: `tests/markdown_parity.rs` + фикстуры `tests/fixtures/rich.{json,md}` (из
   `_rich_document()` в `tests/test_markdown.py`) и `ocr.{json,md}` (синтетические `ocr_line`-блоки);
   вывод Rust совпадает с Python побайтно (кроме CRLF/LF: Python на Windows пишет CRLF через
@@ -54,11 +54,57 @@
   ориентации/fitToPage, `row_breaks`, `print_area`, количеству картинок; для rich-документа также
   совпали anchor col/row и ext картинки.
 
+## Сделано (пилот 3: PPTX)
+
+- `src/pptx.rs` (крейт `pdftoall-render`) — порт `render/pptx.py` прямой генерацией OOXML
+  через `zip`; в `assets/pptx/` лежат статические части шаблона python-pptx (slideMaster1 +
+  11 slideLayout + тема + presProps/viewProps/tableStyles/defaultTextStyle), поэтому пакет
+  открывается PowerPoint и Python-превью без python-pptx:
+  - `render_pptx_bytes(doc, title_slides)` / `render_pptx(doc, path, title_slides)`; CLI
+    `pdftoall-render pptx in.json out.pptx`;
+  - геометрия: единый масштаб `min(13.333/w, 7.5/h)`, центрирование страницы, титульный слайд
+    (`doc.title`, «Converted from PDF · N pages»), `Page.background` первым `p:pic`, затем
+    `Page.blocks + Page.furniture`;
+  - текстовые блоки: одиночная строка (свой textbox по bbox строки, `wrap="none"`), многострочные
+    абзацы одним textbox с мягкими `<a:br/>` (равномерные продолжения — один `<a:p>` c `marL`/
+    `indent`, неоднородные/TOC — отдельные `<a:p>`), маркеры bullet-блоков, `estimate_font_size`
+    для OCR-блоков без строк, `run`-стили (шрифт/кегль/цвет/жирный/курсив/подчёркивание);
+  - таблицы: `a:tbl` с `gridCol`/`tr`, ширины/высоты из `col_edges`/`row_edges` (плюс пересчёт
+    `p:xfrm/a:ext` как суммы колонок/строк, как в python-pptx) или равномерное деление с
+    остатком в последней колонке/строке; merge `rowSpan`/`gridSpan`/`hMerge`/`vMerge`;
+    `tableStyleId` (default или No Style при `border_color`), границы `a:lnL/R/T/B`, заливки
+    `solidFill`/`noFill`, поворот `vert`/`vert270`, поля ячеек `marL/R/T/B`/`anchor`;
+    длинные таблицы (>16 строк) режутся на новые слайды с повтором шапки;
+  - картинки: `p:pic` + `a:blip`, `oneCellAnchor`-подобные позиции, ext/тип по magic bytes
+    (png/jpg/gif/bmp/tiff), дедупликация одинаковых media-частей и отдельные rels на слайд;
+  - упаковка: `[Content_Types].xml`, `_rels/.rels`, `docProps/{app,core}.xml`,
+    `ppt/presentation.xml` + rels, `presProps/viewProps/tableStyles/theme`, master+11 layouts,
+    `ppt/slides/slideN.xml` + rels, `ppt/media/*`.
+- Тесты: `tests/pptx_smoke.rs` (структура пакета, обложка, merge/поворот/границы/заливка/
+  картинка, разбиение длинной таблицы, `title_slides=false`) и unit-тесты в `src/pptx.rs`
+  (`py_round` half-even, `estimate_font_size`, `_layout`); `cargo test` — **11 passed**
+  (3 Markdown/OCR + 2 XLSX + 3 PPTX smoke + 3 unit), fmt/clippy чистые.
+- Паритет с Python через `python-pptx` (сравнение каждого слайда/фигуры: позиции/размеры EMU,
+  `bodyPr`/`pPr`/`rPr`, текст/раны/стили, таблицы с merge/границами/заливками/поворотом/
+  ширинами колонок и высотами строк, картинки/байты, media-имена): `rich`-фикстура, кастомный
+  документ (runs/таблица/merge/поворот/картинка), `samples/quarterly-review.pdf` (native),
+  `arxiv_gan`/`irs_f1040`/`plan` (UniDoc) — **0 отличий**; также 0 отличий на крайних случаях:
+  длинная 18-строчная таблица (16+3 с повтором шапки), таблица без `cells` + фон страницы +
+  невалидный fill, повторы PNG/JPEG и дедупликация media (`image1.jpg`, `image2.png`), TOC/
+  неоднородные/равномерные многострочные абзацы, пустой title, `title_slides=false` (через
+  smoke-тест).
+- Проверено открытием в Microsoft PowerPoint 16 через COM (readonly) Rust-файлов: sample
+  (4 слайда, экспорт в PDF 60 431 Б), сложные таблицы/merge/поворот, длинная таблица,
+  картинки — открываются без ошибок.
+
 ## Ограничения пилота
 
-- PPTX и DOCX (flow/layout) и API/CLI/jobs/упаковка ещё на Python.
+- DOCX (flow/layout), API/CLI/jobs и упаковка ещё на Python.
 - Rust-XLSX проверен через openpyxl; открытие именно Microsoft Excel для Rust-файла ещё не
   проверялось (тема/доп. свойства не генерируются — только обязательные части пакета).
+- Rust-PPTX: визуальный предпросмотр `desktop/web/pptx-preview.js` на Rust-файлах отдельно не
+  прогонялся (XML соответствует python-pptx-выводу, PowerPoint открывает); метаданные
+  `docProps/core.xml`/`app.xml` минимальные (без даты/автора исходного PDF).
 - `native`-парсер (`ingest.py`) остаётся в Python как диагностический; UniDoc уже на Rust.
 
 ## Команды
@@ -72,11 +118,12 @@ cargo test
 ```
 
 Для сравнения с Python: сериализовать `Document` (`dataclasses.fields`, `bytes` → `data_b64`) в JSON,
-запустить `pdftoall-render markdown input.json out.md` / `pdftoall-render xlsx input.json out.xlsx` и
-сравнить с `render_markdown()` / прочитать оба XLSX через `openpyxl`.
+запустить `pdftoall-render markdown input.json out.md` / `pdftoall-render xlsx input.json out.xlsx` /
+`pdftoall-render pptx input.json out.pptx` и сравнить с `render_markdown()` / прочитать оба XLSX через
+`openpyxl` / оба PPTX через `python-pptx`.
 
 ## Следующие шаги
 
-1. Портировать PPTX (608 стр.), DOCX (flow + layout, самый большой объём).
+1. Портировать DOCX (flow + layout, самый большой объём).
 2. Перенести API/CLI/jobs/упаковку на Rust; UniDoc подключить как workspace-крейт вместо subprocess+JSON.
 3. Добавить cross-language parity-тест в CI и решить судьбу `native`/`ingest.py` (диагностический парсер).

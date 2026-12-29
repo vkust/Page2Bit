@@ -3,10 +3,11 @@ use std::fs;
 use std::process::ExitCode;
 
 use pdftoall_render::model::Document;
+use pdftoall_render::pptx::render_pptx_bytes;
 use pdftoall_render::{markdown::render_markdown, xlsx::render_xlsx_bytes};
 
 fn usage() -> ! {
-    eprintln!("usage: pdftoall-render [markdown|xlsx] <document.json> <output>");
+    eprintln!("usage: pdftoall-render [markdown|xlsx|pptx] <document.json> <output>");
     std::process::exit(2);
 }
 
@@ -14,8 +15,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let (format, input_path, output_path) = match args.len() {
         3 => {
-            let format = if args[2].to_lowercase().ends_with(".xlsx") {
+            let lower = args[2].to_lowercase();
+            let format = if lower.ends_with(".xlsx") {
                 "xlsx"
+            } else if lower.ends_with(".pptx") {
+                "pptx"
             } else {
                 "markdown"
             };
@@ -44,6 +48,13 @@ fn main() -> ExitCode {
             Ok(bytes) => bytes,
             Err(err) => {
                 eprintln!("xlsx render failed: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        "pptx" => match render_pptx_bytes(&doc, true) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("pptx render failed: {err}");
                 return ExitCode::from(2);
             }
         },
