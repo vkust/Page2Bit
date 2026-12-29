@@ -344,6 +344,22 @@
 - `parity_check.py` по-прежнему помечает flow-DOCX цифровых PDF как `KNOWN-DIFF` (числовые
   отличия PDFium vs pdfplumber), с `--strict-flow` — ошибка.
 
+## Сделано (пилот 9: локальная сборка релизных NSIS/MSI с Rust-sidecar)
+
+- Пересобран Rust-sidecar под GNU-тулчейн (`build-sidecar.ps1`, с учётом `pdfium-render`):
+  `pdftoall-api-x86_64-pc-windows-gnu.exe` — 19 613 051 Б.
+- `tauri build --bundles nsis,msi` (release, внешний `CARGO_TARGET_DIR`) собрал установщики:
+  `PdfToAll_0.1.43_x64-setup.exe` — **9 350 855 Б** (8.92 MiB),
+  `PdfToAll_0.1.43_x64_en-US.msi` — **13 381 632 Б** (12.76 MiB) — вместо ~48,5/49,7 МБ
+  с Python-sidecar.
+- MSI проверен безопасным административным извлечением (`msiexec /a ... TARGETDIR=temp`, без
+  установки поверх работающего приложения): внутри `PFiles/PdfToAll/pdftoall-api.exe`
+  (19 613 051 Б, SHA-256 совпадает с собранным Rust-sidecar) и `pdftoall-desktop.exe`
+  (22 522 130 Б). Установка поверх установленного 0.1.43 локально не выполнялась (на машине
+  запущено установленное приложение); чистая машина/CI-проверка остаётся.
+- `README.md`/`README.en.md`: размеры обновлены на Rust-сборку (zip ~6 МБ, NSIS ~9 МБ,
+  MSI ~13 МБ).
+
 ## Ограничения пилота
 
 - `native`-парсер (`ingest.py`, pdfplumber) остаётся в Python как диагностический. В Rust для

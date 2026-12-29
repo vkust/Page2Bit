@@ -101,7 +101,7 @@ started by the app when port 8765 is free; an external API (`pdftoall serve --po
 Builds are not code-signed yet: expect a SmartScreen prompt and an rpm GPG warning.
 Checksums are published as `SHA256SUMS.txt` next to the files.
 
-Size: Linux packages `~62–63 MB`, Windows zip `~47 MB`, desktop installers (with API sidecar) NSIS `~48.5 MB` / MSI `~49.7 MB`.
+Size (Rust build): Windows zip `~6 MB`, desktop installers (with Rust API sidecar) NSIS `~9 MB` / MSI `~13 MB`; Linux packages are built in CI (Rust binary).
 Includes the local API (`pdftoall serve`), renderers, `THIRD_PARTY_LICENSES.txt` and `LICENSE`; the desktop app downloads the UniDoc package (~41 MB) automatically on first launch.
 
 ## What it actually does
