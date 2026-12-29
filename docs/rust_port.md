@@ -270,7 +270,8 @@
   `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked
   --workspace`, release-сборка Linux-бинарника и image-смоук; ставится `pkg-config`/`libssl-dev`
   для native-tls); CI запускается и для ветки `feat/rust-port` (run `52599963371` — все jobs,
-  включая `rust`, зелёные на Ubuntu).
+  включая `rust`, зелёные на Ubuntu; run `52600352873` — `rust` с release-сборкой Linux-бинарника
+  и image-смоуком зелёный).
 - `packaging/version.py`: `--write`/`--check` синхронизируют и проверяют версию root
   `Cargo.toml` (`[workspace.package].version`) и записи `pdftoall`/`pdftoall-render` в корневом
   `Cargo.lock` (вместе с прежними `src/pdftoall/__init__.py`, `desktop/src-tauri/Cargo.toml`/
