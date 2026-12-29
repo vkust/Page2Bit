@@ -48,6 +48,19 @@ jobs:
           mkdir -p /tmp/pdftoall-smoke
           ./target/release/pdftoall convert docs/desktop.png -e native -o /tmp/pdftoall-smoke
           for fmt in docx pptx xlsx md; do test -s "/tmp/pdftoall-smoke/desktop.$fmt"; done
+      - name: Install nfpm
+        run: |
+          curl -sSL -o /tmp/nfpm.tgz https://github.com/goreleaser/nfpm/releases/download/v2.41.1/nfpm_2.41.1_Linux_x86_64.tar.gz
+          sudo tar -xzf /tmp/nfpm.tgz -C /usr/local/bin nfpm
+          nfpm --version
+      - name: Build Linux packages
+        run: |
+          bash packaging/build-linux.sh 0.1.43
+          ls -l dist/packages
+          test -s dist/packages/pdftoall_0.1.43_amd64.deb
+          test -s dist/packages/pdftoall-0.1.43-1.x86_64.rpm
+          test -s dist/packages/pdftoall-0.1.43-linux-x86_64.tar.gz
+          dpkg-deb -c dist/packages/pdftoall_0.1.43_amd64.deb | grep -q 'usr/lib/pdftoall/pdftoall'
 
   # Experimental and non-blocking: LibreOffice's PDF import filter depends on the
   # distro build, so a red run here reports the environment, not our code.

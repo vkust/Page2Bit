@@ -596,11 +596,18 @@ fn download_pack(
             );
         }
     } else {
-        let mut response = ureq::get(url)
-            .header("User-Agent", "PdfToAll")
-            .config()
+        let config = ureq::config::Config::builder()
             .timeout_global(Some(Duration::from_secs(UNIDOC_HTTP_TIMEOUT)))
-            .build()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::NativeTls)
+                    .build(),
+            )
+            .build();
+        let agent = config.new_agent();
+        let mut response = agent
+            .get(url)
+            .header("User-Agent", "PdfToAll")
             .call()
             .map_err(|err| PdftoallError::pack(format!("failed to download UniDoc pack: {err}")))?;
         if !response.status().is_success() {

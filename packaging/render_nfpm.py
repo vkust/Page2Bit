@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import platform
 
@@ -17,8 +18,14 @@ def main() -> None:
     args = ap.parse_args()
 
     arch = ARCH_MAP.get(args.arch, args.arch)
+    dist_dir = os.environ.get("PDFTOALL_DIST_DIR", "dist").replace("\\", "/")
     tpl = pathlib.Path(args.template).read_text(encoding="utf-8")
-    print(tpl.replace("@@VERSION@@", args.version).replace("@@ARCH@@", arch), end="")
+    rendered = (
+        tpl.replace("@@VERSION@@", args.version)
+        .replace("@@ARCH@@", arch)
+        .replace("@@DIST@@", dist_dir.rstrip("/"))
+    )
+    print(rendered, end="")
 
 
 if __name__ == "__main__":

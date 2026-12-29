@@ -309,9 +309,9 @@
   `libssl-dev` для native-tls; Python остаётся только для `version.py`, сборщика лицензий и
   `render_nfpm.py`.
 - Проверено локально (GNU-тулчейн, `-OutputRoot` в temp): `build-windows.ps1 -Version 0.1.43
-  -Triple x86_64-pc-windows-gnu` → `pdftoall.exe` 19 613 001 Б (с `pdfium-render` после пилота 8),
-  image-смоук (docx/pptx/xlsx/md), API-смоук, zip `pdftoall-0.1.43-windows-x64.zip` — 6 120 783 Б
-  (вместо ~47 МБ PyInstaller).
+  -Triple x86_64-pc-windows-gnu` → `pdftoall.exe` 19 630 011 Б (с `pdfium-render` и TLS-фиксом
+  после пилотов 8/10), image-смоук (docx/pptx/xlsx/md), API-смоук, zip
+  `pdftoall-0.1.43-windows-x64.zip` — 6 122 094 Б (вместо ~47 МБ PyInstaller).
 - `README.md`/`README.en.md`/`desktop/README.md` обновлены под Rust-sidecar и Rust-сборки.
 
 ## Сделано (пилот 8: word positions через PDFium для flow-DOCX)
@@ -356,24 +356,58 @@
 
 ## Сделано (пилот 9: локальная сборка релизных NSIS/MSI с Rust-sidecar)
 
-- Пересобран Rust-sidecar под GNU-тулчейн (`build-sidecar.ps1`, с учётом `pdfium-render`):
-  `pdftoall-api-x86_64-pc-windows-gnu.exe` — 19 613 051 Б.
+- Пересобран Rust-sidecar под GNU-тулчейн (`build-sidecar.ps1`, с учётом `pdfium-render` и
+  TLS-фикса пилота 10): `pdftoall-api-x86_64-pc-windows-gnu.exe` — 19 630 061 Б.
 - `tauri build --bundles nsis,msi` (release, внешний `CARGO_TARGET_DIR`) собрал установщики:
-  `PdfToAll_0.1.43_x64-setup.exe` — **9 350 855 Б** (8.92 MiB),
-  `PdfToAll_0.1.43_x64_en-US.msi` — **13 381 632 Б** (12.76 MiB) — вместо ~48,5/49,7 МБ
+  `PdfToAll_0.1.43_x64-setup.exe` — **9 355 424 Б** (SHA-256
+  `badaaa17016d43811ccbd728e1894a029dec82b3fa1b4857a3fea6ce1f35f048`),
+  `PdfToAll_0.1.43_x64_en-US.msi` — **13 377 536 Б** (SHA-256
+  `552974da18f9837b81b10e1efe36801e21a621dce0b7a276bc1d1d0ee9d08e36`) — вместо ~48,5/49,7 МБ
   с Python-sidecar.
-- MSI проверен безопасным административным извлечением (`msiexec /a ... TARGETDIR=temp`, без
-  установки поверх работающего приложения): внутри `PFiles/PdfToAll/pdftoall-api.exe`
-  (19 613 051 Б, SHA-256 совпадает с собранным Rust-sidecar) и `pdftoall-desktop.exe`
-  (22 522 130 Б). Извлечённая пара запущена с `PDFTOALL_API_PORT=18767`: desktop поднял
-  `pdftoall-api.exe` из той же папки, `/health` → `0.1.43` (`native:true, unidoc:true`),
-  `/unidoc-pack` → `installed:true, 0.2.8`; `POST /convert` для `samples/quarterly-review.pdf`
-  (`formats=docx, engine=unidoc, docx_mode=flow`) вернул DOCX 21 749 Б с `w:spacing`/`w:position`
-  (word positions через PDFium работают в релизной сборке); штатное закрытие окна завершило оба
-  процесса и освободило порт. Установка поверх установленного 0.1.43 локально не выполнялась
-  (на машине запущено установленное приложение); чистая машина/CI-проверка остаётся.
+- MSI проверен безопасным административным извлечением (`msiexec /a ... TARGETDIR=temp`):
+  внутри `PFiles/PdfToAll/pdftoall-api.exe` (19 630 061 Б, SHA-256 совпадает с собранным
+  Rust-sidecar) и `pdftoall-desktop.exe` (22 522 130 Б). Извлечённая пара запущена с
+  `PDFTOALL_API_PORT=18767`: desktop поднял sidecar, `/health` → `0.1.43` (`native:true,
+  unidoc:true`), `/unidoc-pack` → `installed:true, 0.2.8`; `POST /convert` для
+  `samples/quarterly-review.pdf` (`docx`, `unidoc`, `flow`) вернул DOCX с `w:spacing`/`w:position`;
+  штатное закрытие окна завершило оба процесса.
 - `README.md`/`README.en.md`: размеры обновлены на Rust-сборку (zip ~6 МБ, NSIS ~9 МБ,
   MSI ~13 МБ).
+
+## Сделано (пилот 10: чистая установка NSIS, исправление HTTPS-загрузки UniDoc-пака)
+
+- Полная проверка на этой машине (с разрешения пользователя):
+  - старое установленное приложение 0.1.43 (Python-sidecar) закрыто, удалено через
+    `%LOCALAPPDATA%\PdfToAll\uninstall.exe /S` (exit 0), остатки `PdfToAll` и
+    `%LOCALAPPDATA%\com.pdftoall.desktop` очищены;
+  - новый NSIS `PdfToAll_0.1.43_x64-setup.exe /S` установлен с exit 0 в `%LOCALAPPDATA%\PdfToAll`:
+    `pdftoall-api.exe` (19 630 061 Б, SHA-256 совпал с собранным), `pdftoall-desktop.exe`,
+    `uninstall.exe`, `WebView2Loader.dll`.
+- **Найден и исправлен баг HTTPS:** при первом запуске UI показал «Не удалось установить движок
+  UniDoc: Failed to fetch», в `api-server.log` — паника `ureq`:
+  `uri scheme is https, provider is Rustls but feature is not enabled: rustls` (поток с
+  `pack_lock` падал, мьютекс отравлялся → последующие POST давали 409). Причина: в `ureq 3.6`
+  фича `native-tls` не включает провайдер по умолчанию, нужен явный
+  `Config::builder().tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).build())
+  .build().new_agent()`. Исправлено в `crates/pdftoall/src/unidoc_pack.rs`, sidecar и установщики
+  пересобраны.
+- После чистой переустановки обновлённого NSIS:
+  - первый запуск приложения: sidecar стартует на 8765 с `unidoc:false`, UI сам вызывает
+    `POST /unidoc-pack/install`; Rust-sidecar скачал реальный GitHub-ассет `unidoc-engine-0.2.8-
+    windows-x64.zip` (~43,5 МБ) по HTTPS через native-tls (за ~5 с: 7,5 → 27,5 МБ → установлено),
+    проверил закреплённый SHA-256 `dfd9d847…`, распаковал 10 файлов в
+    `%LOCALAPPDATA%\PdfToAll\unidoc` (`VERSION=0.2.8`); `/health` → `unidoc:true`;
+  - проверка UI через WebView2 CDP (порт 9223): страница загрузилась, «API на связи · 0.1.43»,
+    ошибок установки движка нет; загружен `samples/quarterly-review.pdf` через `#file-input`,
+    нажата «Конвертировать» → вкладки `DOCX/XLSX/PPTX/MD`, ошибок нет, flow-DOCX предпросмотр
+    показал заголовок/текст и 1 таблицу (10 абзацев в `section.docx`), скриншот сохранён в
+    `%TEMP%\opencode\installed-rust-verify\ui.png`;
+  - приложение закрыто, порты 8765/9223 свободны; новая версия оставлена установленной в
+    `%LOCALAPPDATA%\PdfToAll`, UniDoc-пак 0.2.8 на месте.
+- Портативный Windows zip пересобран (`pdftoall.exe` 19 630 011 Б, zip 6 122 094 Б).
+- CI: в job `rust` добавлены установка `nfpm` и полная сборка Linux-пакетов
+  (`build-linux.sh 0.1.43`, проверка `.deb`/`.rpm`/`.tar.gz` и содержимого `.deb`); шаблон
+  `nfpm.yaml.in`/`render_nfpm.py` теперь поддерживают `PDFTOALL_DIST_DIR` (`@@DIST@@`).
 
 ## Ограничения пилота
 

@@ -16,7 +16,7 @@ description: |
   spreadsheets with real numbers.
 depends: []
 contents:
-  - src: dist/pdftoall
+  - src: @@DIST@@/pdftoall
     dst: /usr/lib/pdftoall
     type: tree
   - src: packaging/pdftoall-launcher.sh
@@ -27,7 +27,7 @@ contents:
     dst: /usr/share/man/man1/pdftoall.1
     file_info:
       mode: 0644
-  - src: dist/pdftoall/THIRD_PARTY_LICENSES.txt
+  - src: @@DIST@@/pdftoall/THIRD_PARTY_LICENSES.txt
     dst: /usr/share/doc/pdftoall/THIRD_PARTY_LICENSES.txt
     file_info:
       mode: 0644
