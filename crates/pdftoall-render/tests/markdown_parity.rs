@@ -1,13 +1,26 @@
 use pdftoall_render::model::Document;
 use pdftoall_render::render_markdown;
 
-#[test]
-fn matches_python_rich_fixture() {
-    let doc: Document =
-        serde_json::from_str(include_str!("fixtures/rich.json")).expect("rich fixture JSON");
-    let expected = include_str!("fixtures/rich.md");
+fn assert_fixture(json: &str, expected: &str) {
+    let doc: Document = serde_json::from_str(json).expect("fixture JSON");
     let actual = render_markdown(&doc);
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn matches_python_rich_fixture() {
+    assert_fixture(
+        include_str!("fixtures/rich.json"),
+        include_str!("fixtures/rich.md"),
+    );
+}
+
+#[test]
+fn matches_python_ocr_flow_fixture() {
+    assert_fixture(
+        include_str!("fixtures/ocr.json"),
+        include_str!("fixtures/ocr.md"),
+    );
 }
 
 #[test]

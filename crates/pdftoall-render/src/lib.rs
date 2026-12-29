@@ -2,6 +2,7 @@
 //!
 //! Pilot milestone: Markdown renderer ported from `src/pdftoall/render/markdown.py`.
 
+pub mod flow;
 pub mod markdown;
 pub mod model;
 

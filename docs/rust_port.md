@@ -15,21 +15,25 @@
   - `src/markdown.rs` — порт `src/pdftoall/render/markdown.py`: заголовки/параграфы/списки/подписи,
     inline Markdown и HTML, GFM pipe-таблицы и HTML-таблицы с объединениями/заливками, data-URI
     изображения, разрывы страниц, TOC с отточиями, экранирование;
+  - `src/flow.rs` — порт `_prepare_flow_blocks`/`_group_ocr_lines` из `render/docx.py`:
+    слияние OCR-фрагментов в визуальные строки и абзацы, склейка переносов, маркированные/
+    нумерованные пункты, табуляция разнесённых фрагментов (`tab_stop`), `first_line_indent`,
+    `justify`, слияние заголовка-продолжения и вертикальные интервалы `space_before/after`;
   - `src/main.rs` — CLI `pdftoall-render <document.json> <output.md>`.
-- Тесты: `tests/markdown_parity.rs` + фикстуры `tests/fixtures/rich.{json,md}`, сгенерированные из
-  `_rich_document()` в `tests/test_markdown.py`; вывод Rust совпадает с Python побайтно (кроме
-  CRLF/LF: Python на Windows пишет CRLF через `Path.write_text`, Rust — LF).
+- Тесты: `tests/markdown_parity.rs` + фикстуры `tests/fixtures/rich.{json,md}` (из
+  `_rich_document()` в `tests/test_markdown.py`) и `ocr.{json,md}` (синтетические `ocr_line`-блоки);
+  вывод Rust совпадает с Python побайтно (кроме CRLF/LF: Python на Windows пишет CRLF через
+  `Path.write_text`, Rust — LF). `cargo test` — 3 passed.
 - Проверен паритет вне фикстуры (временный скрипт, JSON из `dataclasses`):
-  `samples/quarterly-review.pdf` (native) и случайные PDF (`dummy`, `somatosensory`, `arxiv_gan`,
-  `drylab`, UniDoc 0.2.8) — Markdown-вывод Rust и Python совпал посимвольно после нормализации
-  переводов строк (размеры 2868, 19, 661574, 996285, 10429695 байт).
+  `samples/quarterly-review.pdf` (native), `plan.pdf` (UniDoc OCR) и случайные PDF (`dummy`,
+  `somatosensory`, `arxiv_gan`, `drylab`, UniDoc 0.2.8) — Markdown-вывод Rust и Python совпал
+  посимвольно после нормализации переводов строк (размеры 2868, 10957, 19, 661574, 996285,
+  10429695 байт).
 
 ## Ограничения пилота
 
-- Не портирован `_prepare_flow_blocks`/`_group_ocr_lines` из `render/docx.py`: для документов с
-  `ocr_line=true` (OCR-сканы) Rust пока рендерит `page.blocks` без склейки OCR-строк/отступов.
-  Для документов без `ocr_line` функция в Python — тождественная, поэтому паритет полный.
 - Остальные рендереры (XLSX, PPTX, DOCX flow/layout) и API/CLI/jobs/упаковка ещё на Python.
+- `native`-парсер (`ingest.py`) остаётся в Python как диагностический; UniDoc уже на Rust.
 
 ## Команды
 
@@ -46,7 +50,6 @@ cargo test
 
 ## Следующие шаги
 
-1. Портировать `_prepare_flow_blocks`/`_group_ocr_lines` (паритет на OCR-сканах), затем XLSX (946 стр.),
-   PPTX (608 стр.), DOCX (flow + layout, самый большой объём).
+1. Портировать XLSX (946 стр.), PPTX (608 стр.), DOCX (flow + layout, самый большой объём).
 2. Перенести API/CLI/jobs/упаковку на Rust; UniDoc подключить как workspace-крейт вместо subprocess+JSON.
 3. Добавить cross-language parity-тест в CI и решить судьбу `native`/`ingest.py` (диагностический парсер).

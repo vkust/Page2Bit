@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use base64::Engine as _;
 use regex::Regex;
 
+use crate::flow::prepare_flow_blocks;
 use crate::model::{
     cell_visual_lines, sanitize_text, Block, Document, Page, Table, TableCell, TextLine, TextRun,
 };
@@ -936,9 +937,12 @@ fn image_markdown(block: &Block, index: usize) -> String {
 }
 
 fn render_page(page: &Page, image_counter: &mut usize) -> String {
+    let page_width = if page.width != 0.0 { page.width } else { 595.0 };
+    let content_w = (page_width * 0.82).max(72.0);
+    let blocks = prepare_flow_blocks(page, content_w);
     let mut chunks: Vec<String> = Vec::new();
     let mut previous_kind = String::new();
-    for block in &page.blocks {
+    for block in &blocks {
         let mut kind = block.kind.clone();
         let markdown = match block.kind.as_str() {
             "heading" => heading_markdown(block),
