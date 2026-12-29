@@ -355,8 +355,13 @@
 - MSI проверен безопасным административным извлечением (`msiexec /a ... TARGETDIR=temp`, без
   установки поверх работающего приложения): внутри `PFiles/PdfToAll/pdftoall-api.exe`
   (19 613 051 Б, SHA-256 совпадает с собранным Rust-sidecar) и `pdftoall-desktop.exe`
-  (22 522 130 Б). Установка поверх установленного 0.1.43 локально не выполнялась (на машине
-  запущено установленное приложение); чистая машина/CI-проверка остаётся.
+  (22 522 130 Б). Извлечённая пара запущена с `PDFTOALL_API_PORT=18767`: desktop поднял
+  `pdftoall-api.exe` из той же папки, `/health` → `0.1.43` (`native:true, unidoc:true`),
+  `/unidoc-pack` → `installed:true, 0.2.8`; `POST /convert` для `samples/quarterly-review.pdf`
+  (`formats=docx, engine=unidoc, docx_mode=flow`) вернул DOCX 21 749 Б с `w:spacing`/`w:position`
+  (word positions через PDFium работают в релизной сборке); штатное закрытие окна завершило оба
+  процесса и освободило порт. Установка поверх установленного 0.1.43 локально не выполнялась
+  (на машине запущено установленное приложение); чистая машина/CI-проверка остаётся.
 - `README.md`/`README.en.md`: размеры обновлены на Rust-сборку (zip ~6 МБ, NSIS ~9 МБ,
   MSI ~13 МБ).
 
