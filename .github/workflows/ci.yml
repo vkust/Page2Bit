@@ -40,6 +40,14 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked --workspace
+      - name: Release binary smoke (Linux)
+        run: |
+          cargo build --locked --release -p pdftoall --bin pdftoall
+          ./target/release/pdftoall --version
+          ./target/release/pdftoall info docs/desktop.png > /dev/null
+          mkdir -p /tmp/pdftoall-smoke
+          ./target/release/pdftoall convert docs/desktop.png -e native -o /tmp/pdftoall-smoke
+          for fmt in docx pptx xlsx md; do test -s "/tmp/pdftoall-smoke/desktop.$fmt"; done
 
   # Experimental and non-blocking: LibreOffice's PDF import filter depends on the
   # distro build, so a red run here reports the environment, not our code.

@@ -268,7 +268,9 @@
   .[api]`; Rust-sidecar собирается `packaging/build-sidecar.ps1` до `tauri build`.
 - `.github/workflows/ci.yml`: добавлен job `rust` (ubuntu-latest: `cargo fmt --all -- --check`,
   `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked
-  --workspace`; ставится `pkg-config`/`libssl-dev` для native-tls).
+  --workspace`, release-сборка Linux-бинарника и image-смоук; ставится `pkg-config`/`libssl-dev`
+  для native-tls); CI запускается и для ветки `feat/rust-port` (run `52599963371` — все jobs,
+  включая `rust`, зелёные на Ubuntu).
 - `packaging/version.py`: `--write`/`--check` синхронизируют и проверяют версию root
   `Cargo.toml` (`[workspace.package].version`) и записи `pdftoall`/`pdftoall-render` в корневом
   `Cargo.lock` (вместе с прежними `src/pdftoall/__init__.py`, `desktop/src-tauri/Cargo.toml`/
