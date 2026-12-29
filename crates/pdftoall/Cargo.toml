@@ -1,0 +1,31 @@
+[package]
+name = "pdftoall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PdfToAll: PDF/images -> DOCX/XLSX/PPTX/Markdown, local CLI and API"
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
+pdftoall-render = { path = "../pdftoall-render" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tiff = { version = "0.11", default-features = false, features = ["deflate", "lzw", "jpeg"] }
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[lib]
+name = "pdftoall"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pdftoall"
+path = "src/bin/pdftoall.rs"
+
+[[bin]]
+name = "pdftoall-api"
+path = "src/bin/pdftoall-api.rs"

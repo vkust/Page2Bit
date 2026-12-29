@@ -2009,9 +2009,14 @@ fn build_zip(sheets: &[Sheet], style_table: &mut StyleTable) -> Result<Vec<u8>, 
             } else {
                 image.ext.as_str()
             };
-            let media_name = format!("image{media_index}.{ext}");
+            let media_ext = if ext.eq_ignore_ascii_case("jpg") {
+                "jpeg"
+            } else {
+                ext
+            };
+            let media_name = format!("image{media_index}.{media_ext}");
             let rel_id = img_index + 1;
-            let mime = match ext {
+            let mime = match media_ext.to_ascii_lowercase().as_str() {
                 "png" => "image/png",
                 "jpg" | "jpeg" => "image/jpeg",
                 "gif" => "image/gif",
@@ -2020,7 +2025,7 @@ fn build_zip(sheets: &[Sheet], style_table: &mut StyleTable) -> Result<Vec<u8>, 
                 "tif" | "tiff" => "image/tiff",
                 _ => "application/octet-stream",
             };
-            content_type_defaults.insert(ext.to_string(), mime.to_string());
+            content_type_defaults.insert(media_ext.to_string(), mime.to_string());
             drawing_rels.push_str(&format!(
                 r#"<Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="/xl/media/{media_name}" Id="rId{rel_id}"/>"#
             ));

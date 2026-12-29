@@ -162,9 +162,110 @@
   - Word 16 COM открывает Rust layout (2 стр.) и flow (3 стр.) файлы и экспортирует в PDF с
     ожидаемым числом страниц; python-docx открывает все проверенные Rust-файлы.
 
+## Сделано (пилот 5: pipeline, CLI, API, jobs, UniDoc pack, image input)
+
+- Добавлен крейт `crates/pdftoall` (библиотека `pdftoall`, бинарники `pdftoall` и `pdftoall-api`):
+  - `unidoc.rs` — адаптер UniDoc: поиск `unidoc-engine` (`UNIDOC_ENGINE_BIN` → установленный
+    pack → PATH → рядом с exe), запуск `unidoc-engine parse <path> --json` с таймаутом
+    `UNIDOC_TIMEOUT` (600 с), строгий маппинг контракта `pdftoall-document/1` в `Document`
+    с теми же проверками, что `engines.py` (`schema`, `kind`, `ocr_line`, bbox/float/int,
+    base64 изображений, non-finite/overflow, обязательные поля, `source`-fallback);
+    exit 2 → `Input` (422), прочие ошибки → `Engine` (501), таймаут/запуск/невалидный JSON —
+    с теми же текстами;
+  - `engines.rs` — `available_engines()`, `resolve_engine("auto"→unidoc)`, удалённые
+    `docling`/`marker`, `which`, `unoconvert_path`, `soffice_path` (env/PATH/Program Files,
+    `.exe`→`.com` на Windows);
+  - `unidoc_pack.rs` — порт `unidoc_pack.py`: константы v0.2.8 (SHA-256 `dfd9d847…`, лимиты
+    100 MiB / 300 MiB / 100 записей), `unidoc_status` (включая `update_available`,
+    `install_available`, неполные установки), `install_unidoc_pack` / `remove_unidoc_pack`:
+    проверка URL (`https` или `file://` только через env override), pinned SHA-256 до сети,
+    потоковая загрузка (ureq + native-tls на Windows / `file://`), проверка архива (zip-slip,
+    абсолютные пути/диск, `..`/`.`/пустые сегменты, обратные слэши, symlink/encrypted/duplicate
+    записи, обязательные файлы, манифест моделей с bytes/SHA-256), безопасная распаковка с
+    лимитами, staging `.unidoc-work-*`, атомарная замена с backup `.unidoc-backup-*` и
+    восстановлением при ошибке, прогресс-события `download/verify/extract/install/done`;
+  - `image_input.rs` — PNG/JPEG/WebP/BMP/TIFF/GIF: EXIF-ориентация (`image` decoder), много-
+    кадровые TIFF (`tiff` crate) и GIF, сохранение исходных байт PNG/JPEG когда безопасно,
+    конвертация прозрачности, страницы A4 (ландшафт/портрет, поля 18pt, bbox по центру),
+    `image_to_document`, `image_page_count`, `image_to_pdf` (минимальный PDF с DCTDecode
+    JPEG-кадрами для LibreOffice-моста) и `image_as_pdf` (temp-dir);
+  - `pipeline.rs` — `parse`/`convert`/`detect` с прогрессом и отменой: `auto` требует UniDoc,
+    `native` для изображений вставляет оригинальные картинки, для PDF в Rust использует
+    встроенный UniDoc-пайплайн (pdfplumber-диагностика осталась в Python); рендеры вызывают
+    `pdftoall-render` (DOCX layout/flow, XLSX, PPTX, Markdown); `detect` считает
+    pages/chars/tables/scanned/dominant_merged_table/columns/multi_column/recommended_engine
+    по UniDoc-документу (колонки — occupancy-проекция слов, приближённых делением строки
+    пропорционально длинам слов; на `02_two_column.pdf`/`07_three_column.pdf` даёт 2/3,
+    на `document_1.pdf` `dominant_merged_table=true`, на `sample` columns=1);
+  - `libreoffice.rs` — мост LibreOffice: `UNO_INPUT_FILTERS` (docx/odt/rtf/pptx/odp),
+    `unoconvert` (с авто-запуском `unoserver` и проверкой порта) или прямой `soffice`
+    (`--headless --infilter=… --outdir`, временный профиль, таймаут 240 с), валидация
+    результата (размер ≥200 Б, маркер `encrypted and can` в XML/RTF/fallback-байтах);
+  - `jobs.rs` — потоковый `JobManager`: `submit` (санитизация имён загрузок, дедупликация,
+    форматы/режим), фоновый поток с прогрессом `{name}: {stage}`, кооперативная отмена
+    (`cancelling`→`cancelled`), упаковка результатов в `result.zip` (с дедупликацией имён),
+    snapshots с теми же полями/`download_url`/`result_ready`, `get/list/cancel/result_path/delete`,
+    очистка workspace при отмене/ошибке/удалении;
+  - `api.rs` — локальный HTTP/1.1 сервер без фреймворков (по соединению на запрос):
+    `/health`, `/detect`, `/convert` (multipart, несколько файлов/форматов, одиночный файл
+    или zip, `Content-Disposition`, `docx_mode`/`engine`/`libreoffice`, очистка temp),
+    `/jobs` (POST/GET, `{id}`, `/cancel`, `/result`, DELETE 204), `/unidoc-pack`
+    (GET/POST install/DELETE с busy-lock 409, ошибки 400/502); статусы и тексты ошибок как
+    FastAPI (422/501/500/404/409), CORS только для `localhost`/`127.0.0.1`/`tauri.localhost`
+    и `tauri://localhost`, multipart с повторяющимися `files`, `filename*`, urlencoded,
+    chunked и `Expect: 100-continue`; ответы — только после чтения в память, temp-каталоги
+    удаляются;
+  - `cli.rs` + `src/bin/{pdftoall,pdftoall-api}.rs` — порт `cli.py`: `--version`,
+    `convert` (файлы/каталоги рекурсивно, дедупликация stem `-2`, `--json`, `--progress`,
+    `--libreoffice` с пропуском неподдерживаемых форматов, `--docx-mode`, exit 2 при ошибках
+    пакета/отдельного файла), `info`, `engines`, `serve [--host --port --log-level]`;
+    Ctrl+C на Windows печатает `cancelled` и завершает с кодом 130; `pdftoall-api` — тот же
+    CLI (нужен для sidecar `serve`/`--version`).
+- Тесты: `tests/unidoc_mapping.rs` (4), `tests/unidoc_pack.rs` (7), `tests/image_input.rs` (5),
+  `tests/pipeline.rs` (8, включая проверку читаемости `image_to_pdf` через UniDoc),
+  `tests/api.rs` (1 сквозной: health/CORS/OPTIONS, detect, convert single/zip/markdown/flow,
+  ошибки 422, очистка temp, jobs single/batch/result/delete/404, UniDoc sample PDF, fake pack
+  install/health/remove/ошибки 400/502), `tests/cli.rs` (6: version/engines + `pdftoall-api
+  --version`, info/convert, batch с одноимёнными stem, рекурсивный каталог с ошибкой,
+  progress/broken image, аргументы/каталог по умолчанию). `cargo test --workspace` —
+  **48 passed** (17 в `pdftoall-render` + 31 в `pdftoall`), fmt/clippy чистые.
+- Паритет пайплайна (Rust CLI/API vs Python `convert(..., engine="unidoc")`):
+  - layout DOCX: DOM `word/document.xml`/`styles.xml`/`numbering.xml`/`docProps/core.xml`
+    совпадает для `samples/quarterly-review.pdf`, `document_1.pdf`, `aerodynamics04.pdf`,
+    `plan.pdf` (скан), плюс ранее проверенные документы пилота 4;
+  - flow DOCX: совпадает для OCR-скана `plan.pdf` и изображений; для цифровых PDF
+    (`sample`, `document_1`, `aerodynamics04`) текст/страницы/таблицы совпадают, но
+    различаются разбиение на раны и `w:ind` из-за отсутствия `attach_word_positions`
+    (см. ограничения);
+  - XLSX/PPTX/Markdown: `openpyxl`/`python-pptx`/побайтовое сравнение — совпадение на всех
+    четырёх PDF в flow и на `sample`/`aerodynamics04` в layout; в layout для
+    `document_1`/`plan` Python-рендер DOCX мутирует `cell.font_size` пустых ячеек, и
+    последующий XLSX в том же вызове получает 9.8/11.3 вместо fallback 9/10 (Rust-рендеры
+    принимают `&Document` и не мутируют документ; при отдельной конвертации XLSX совпадение);
+  - изображения (PNG/JPEG, native): DOCX layout/flow DOM EQUAL, Markdown равен, PPTX —
+    те же слайды/фигуры, XLSX — те же листы/размеры/картинки; media-имена/байты совпадают
+    (в XLSX `jpg` нормализуется в `jpeg`, как у openpyxl).
+- Кросс-языковая проверка паритета: `crates/pdftoall/scripts/parity_check.py --rust-bin
+  <pdftoall.exe> [files...]` (по умолчанию `samples/quarterly-review.pdf` + сгенерированный PNG).
+  Python-выводы рендерятся по одному формату за вызов, чтобы мутации общего `Document`
+  (`attach_word_positions`, fallback `cell.font_size` в layout-DOCX) не влияли на сравнение;
+  сравниваются DOCX (DOM `document/styles/numbering/core` + media), XLSX (`openpyxl`),
+  PPTX (`python-pptx`), Markdown (с нормализацией CRLF→LF: Python `Path.write_text` на Windows
+  пишет CRLF, Rust — LF). Flow-DOCX на цифровых PDF помечается как `KNOWN-DIFF`, с `--strict-flow`
+  считается ошибкой. Прогон: `samples/quarterly-review.pdf`, `plan.pdf`, `document_1.pdf`,
+  `aerodynamics04.pdf`, PNG — `PARITY OK`.
+- `docs/rust_port.md`, `Cargo.toml`/`Cargo.lock` обновлены; desktop-сборка пока использует
+  Python-sidecar (`build-sidecar.ps1`/PyInstaller) — переключение sidecar на Rust-бинарник
+  `pdftoall-api` и удаление Python-реализации планируются после приёмки паритета.
+
 ## Ограничения пилота
 
-- API/CLI/jobs и упаковка ещё на Python.
+- `native`-парсер (`ingest.py`, pdfplumber) остаётся в Python как диагностический. В Rust для
+  PDF `native` — алиас встроенного UniDoc-пайплайна; `detect()` в Rust также использует UniDoc,
+  поэтому на сканах он видит OCR-текст/таблицы (`plan.pdf`: chars 7784, tables 3, scanned=true
+  против 0/0/true у Python pdfplumber), а счётчик символов цифровых PDF может отличаться
+  (`aerodynamics04`: 21956 против 22901) — остальные поля (`pages`, `tables`, `scanned`,
+  `columns`, `multi_column`, `dominant_merged_table`, `recommended_engine`) совпадают.
 - DOCX UniDoc flow на **цифровых** PDF: Python-рендер (`_render_flow_docx`) перед вёрсткой
   вызывает `attach_word_positions` (pdfplumber): добавляет `line.word_boxes`, восстанавливает
   потерянные пробелы и rise-стили из текстового слоя PDF. В Rust этот шаг не портирован
@@ -179,7 +280,13 @@
 - DOCX: пакет не содержит `stylesWithEffects.xml`, `customXml/*` и `docProps/thumbnail.jpeg`
   (python-docx/Word открывают без них); фон `_flow_background_png` перекодируется в PNG
   (пиксели совпадают с PIL, байты/размер отличаются).
-- `native`-парсер (`ingest.py`) остаётся в Python как диагностический; UniDoc уже на Rust.
+- Rust-API: HTTPS-загрузка UniDoc-пака реализована через `ureq`+`native-tls`, но вживую
+  проверена только `file://`-установка (fake pack) и реальный установленный UniDoc; заголовки
+  `Content-Type`/`Content-Disposition` и коды ответов проверены сквозным тестом. Сервер
+  однопоточный по соединению (один запрос на соединение, `Connection: close`), без TLS и
+  access-логов uvicorn.
+- Rust-CLI: `pdftoall-api` работает как алиас CLI (`--version`, `serve`); sidecar-сборка
+  Tauri пока собирает Python `pdftoall-api.exe`, переключение — следующий шаг.
 
 ## Команды
 
@@ -199,7 +306,11 @@ cargo test
 
 ## Следующие шаги
 
-1. Перенести API/CLI/jobs/упаковку на Rust; UniDoc подключить как workspace-крейт вместо subprocess+JSON.
+1. Переключить desktop-sidecar и сборку установщиков на Rust-бинарник `pdftoall-api` (`packaging/
+   build-sidecar.ps1`, CI/release workflow, `desktop/src-tauri/binaries`), проверить установленный
+   NSIS/MSI с Rust-sidecar; после приёмки удалить Python-реализацию рендереров/API/CLI/jobs из
+   поставки.
 2. Портировать `attach_word_positions` (извлечение символов/word boxes из текстового слоя PDF) или
    получать word boxes из UniDoc, чтобы UniDoc-flow на цифровых PDF совпадал с Python.
-3. Добавить cross-language parity-тест в CI и решить судьбу `native`/`ingest.py` (диагностический парсер).
+3. Добавить cross-language parity-тест в CI (Rust CLI/API vs Python на samples/корпусе), решить
+   судьбу `native`/`ingest.py` (диагностический парсер) и `detect()` на pdfplumber.
