@@ -317,8 +317,13 @@
   динамической загрузкой PDFium (`pdfium-render = "=0.9.4"`, та же версия/ABI, что у UniDoc):
   - поиск библиотеки: `PDFIUM_PATH` → рядом с `unidoc-engine` → каталог UniDoc-пака →
     рядом с исполняемым файлом; если библиотеки нет — шаг молча пропускается;
-  - извлечение символов PDFium (`text.chars()`: unicode, loose/tight bounds, `scaled_font_size`,
-    `angle_degrees`, `font_name`), поворот в top-left координаты страницы;
+  - извлечение символов PDFium (`text.chars()`: unicode, loose/tight bounds, `origin`,
+    `scaled_font_size`, `angle_degrees`, `font_name`, `is_generated`), поворот в top-left
+    координаты страницы; `x0` берётся из origin, а `x1` для горизонтального текста — из origin
+    следующего символа на той же строке (если между ними нет сгенерированного PDFium пробела):
+    это совпадает с границами символов pdfminer/pdfplumber, тогда как loose-bounds PDFium
+    включает боковые свесы глифов (`r`, `f`); сгенерированные пробелы исключаются из
+    `space_chars`, чтобы не разрезать слова в обоснованном тексте;
   - перенесены `_line_space_flags`, `_has_space_glyph_between`, `_rebuild_line_runs_with_spaces`,
     `_apply_char_rises_to_runs`, `_enrich_line_from_chars` (word_boxes, восстановление пробелов,
     rise-стили), `_lines_from_chars`/повёрнутые строки для ячеек таблиц, `cell.text_top_offset`,
@@ -334,14 +339,15 @@
 - Сравнение с Python (`parity_check.py`, UniDoc + установленный UniDoc-пак с `pdfium.dll`):
   - `plan.pdf` (скан) — flow-DOCX по-прежнему **EQUAL**; layout/XLSX/PPTX/MD всех проверенных
     файлов EQUAL;
-  - `sample/quarterly-review.pdf` flow: 45 абзацев, 39 полностью идентичны; отличия — 3 строки
+  - `sample/quarterly-review.pdf` flow: все абзацы и таблицы совпадают, кроме 3 строк
     маркированных списков (Rust сопоставил ZapfDingbats-буллет через PDFium и строит точный
     word-box план с трекингом, Python pdfplumber видит глиф `l` вместо `●`, не привязывает
-    word boxes и ставит таб) и 2 абзаца с расхождением `w:spacing` на 1 twip;
+    word boxes и ставит таб);
   - `document_1.pdf` flow: DOM отличается только одним `w:position` (rise 1 vs 2 из-за
     несовпадения bbox PDFium/pdfplumber) и байтами фонового PNG (перекодирование, пиксели равны);
-  - `aerodynamics04.pdf` flow: вместо прежнего структурного расхождения (216 vs 184 абзаца)
-    осталось отличие в `w:spacing` первого inline-параграфа; текст/страницы/таблицы совпадают.
+  - `aerodynamics04.pdf` flow: 215/215 абзацев с одинаковым текстом; остались только
+    run-level отличия `w:spacing`/`w:position` в word-box планах (первое — `p[1]/r[2]/rPr`),
+    прежнее структурное расхождение (216 vs 184/197 элементов) ушло.
 - `parity_check.py` по-прежнему помечает flow-DOCX цифровых PDF как `KNOWN-DIFF` (числовые
   отличия PDFium vs pdfplumber), с `--strict-flow` — ошибка.
 
@@ -376,11 +382,11 @@
   `columns`, `multi_column`, `dominant_merged_table`, `recommended_engine`) совпадают.
 - DOCX UniDoc flow на **цифровых** PDF: `attach_word_positions` портирован (PDFium из
   `PDFIUM_PATH`/UniDoc-пака); при отсутствии `pdfium.dll` шаг пропускается (как Python без
-  pdfplumber). Точный побайтовый DOM flow-DOCX на цифровых PDF не гарантируется: PDFium и
-  pdfplumber дают немного разные bbox символов (отличия `w:spacing` на 1–3 twip, `w:position`
-  на 1 pt, и буллеты ZapfDingbats, которые PDFium распознаёт как `●`, а pdfplumber — как `l`),
-  поэтому `parity_check.py --strict-flow` на таких файлах сообщает отличия; для OCR-сканов и
-  изображений flow-DOCX совпадает полностью.
+  pdfplumber). Точный побайтовый DOM flow-DOCX на цифровых PDF не гарантируется: остаются
+  отличия `w:spacing`/`w:position` из-за bbox/шрифтовых метрик PDFium vs pdfplumber и буллеты
+  ZapfDingbats (PDFium распознаёт `●`, pdfplumber — `l`), поэтому `parity_check.py
+  --strict-flow` на таких файлах сообщает отличия; для OCR-сканов и изображений flow-DOCX
+  совпадает полностью.
 - Rust-XLSX проверен через openpyxl; открытие именно Microsoft Excel для Rust-файла ещё не
   проверялось (тема/доп. свойства не генерируются — только обязательные части пакета).
 - Rust-PPTX: визуальный предпросмотр `desktop/web/pptx-preview.js` на Rust-файлах отдельно не

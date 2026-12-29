@@ -84,11 +84,14 @@ struct Char {
     text: String,
     x0: f64,
     x1: f64,
+    loose_x1: f64,
     top: f64,
     bottom: f64,
+    baseline: f64,
     size: f64,
     rotation: f64,
     font: String,
+    generated: bool,
 }
 
 fn char_text(value: &str) -> String {
@@ -154,8 +157,8 @@ fn extract_chars(page: &PdfPage<'_>, page_height: f64) -> Vec<Char> {
         let right = rect.right().value as f64;
         let bottom = rect.bottom().value as f64;
         let top = rect.top().value as f64;
-        let x0 = left.min(right);
-        let x1 = left.max(right);
+        let loose_x0 = left.min(right);
+        let loose_x1 = left.max(right);
         let high = top.max(bottom);
         let low = top.min(bottom);
         let y_top = page_height - high;
@@ -165,18 +168,86 @@ fn extract_chars(page: &PdfPage<'_>, page_height: f64) -> Vec<Char> {
             size = (y_bottom - y_top).max(0.0);
         }
         let angle = ch.angle_degrees().map(f64::from).unwrap_or(0.0);
+        let rotation = snap_pdfium_angle(angle);
+        let origin = ch.origin().ok();
+        let origin_x = origin
+            .map(|(x, _)| x.value as f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or(loose_x0);
+        let baseline = origin
+            .map(|(_, y)| page_height - y.value as f64)
+            .filter(|value| value.is_finite())
+            .unwrap_or((y_top + y_bottom) / 2.0);
+        let x0 = if rotation == 0.0 { origin_x } else { loose_x0 };
         out.push(Char {
             text: unicode.to_string(),
             x0,
-            x1,
+            x1: loose_x1,
+            loose_x1,
             top: y_top,
             bottom: y_bottom,
+            baseline,
             size,
-            rotation: snap_pdfium_angle(angle),
+            rotation,
             font: ch.font_name().to_lowercase(),
+            generated: ch.is_generated().unwrap_or(false),
         });
     }
+    refine_char_extents(&mut out);
     out
+}
+
+/// Replace the loose glyph-box right edge with the next character origin on
+/// the same line. PDFium's loose box includes the glyph's side bearings (some
+/// letters like `r` or `f` extend past the advance), while pdfminer/pdfplumber
+/// character boxes end at the advance/kerning boundary; the next glyph origin
+/// matches that boundary for adjacent text.
+fn refine_char_extents(chars: &mut [Char]) {
+    let sources: Vec<(f64, f64, f64, f64, bool)> = chars
+        .iter()
+        .map(|ch| (ch.x0, ch.loose_x1, ch.baseline, ch.size, ch.generated))
+        .collect();
+    for (index, ch) in chars.iter_mut().enumerate() {
+        if ch.rotation != 0.0 || ch.generated {
+            continue;
+        }
+        let (x0, loose_x1, baseline, size, _) = sources[index];
+        let tolerance = 0.5 + size * 0.05;
+        let mut next_origin: Option<f64> = None;
+        for (other_index, &(other_x0, _, other_baseline, other_size, other_generated)) in
+            sources.iter().enumerate()
+        {
+            if other_index == index || other_generated {
+                continue;
+            }
+            if other_x0 <= x0 + 1e-6 {
+                continue;
+            }
+            if other_x0 > loose_x1 + tolerance {
+                continue;
+            }
+            if (other_baseline - baseline).abs() > 0.6 * size.max(other_size) {
+                continue;
+            }
+            // A generated space marks stretched justification between glyphs:
+            // the next origin is not this glyph's advance boundary.
+            if sources
+                .iter()
+                .any(|&(gen_x0, _, gen_baseline, gen_size, generated)| {
+                    generated
+                        && (gen_baseline - baseline).abs() <= 0.6 * size.max(gen_size)
+                        && gen_x0 > x0 + 1e-6
+                        && gen_x0 < other_x0 - 1e-6
+                })
+            {
+                continue;
+            }
+            if next_origin.map(|value| other_x0 < value).unwrap_or(true) {
+                next_origin = Some(other_x0);
+            }
+        }
+        ch.x1 = next_origin.unwrap_or(loose_x1);
+    }
 }
 
 fn has_space_glyph_between(prev: &Char, ch: &Char, space_chars: &[&Char]) -> bool {
@@ -383,7 +454,7 @@ fn enrich_line_from_chars(line: &mut TextLine, chars: &[Char], spaces: &[&Char])
     }
     let local_spaces: Vec<&Char> = chars
         .iter()
-        .filter(|ch| ch.text.trim().is_empty() && ch.rotation == 0.0)
+        .filter(|ch| ch.text.trim().is_empty() && ch.rotation == 0.0 && !ch.generated)
         .collect();
     let space_chars: Vec<&Char> = if local_spaces.is_empty() {
         spaces
@@ -609,7 +680,7 @@ fn lines_from_chars(chars: &[&Char]) -> Vec<CharLine> {
     let space_chars: Vec<&Char> = upright
         .iter()
         .copied()
-        .filter(|ch| ch.text.trim().is_empty())
+        .filter(|ch| ch.text.trim().is_empty() && !ch.generated)
         .collect();
     let rotated: Vec<&Char> = chars
         .iter()
@@ -756,7 +827,7 @@ fn attach_for_page(page: &mut Page, chars: &[Char]) {
         }
         let spaces_all: Vec<&Char> = chars
             .iter()
-            .filter(|ch| ch.text.trim().is_empty())
+            .filter(|ch| ch.text.trim().is_empty() && !ch.generated)
             .collect();
         for (entry_index, (target, _)) in entries.iter().enumerate() {
             if per_line[entry_index].is_empty() {
