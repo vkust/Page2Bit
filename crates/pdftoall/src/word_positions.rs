@@ -177,7 +177,7 @@ fn extract_chars(page: &PdfPage<'_>, page_height: f64) -> Vec<Char> {
         let baseline = origin
             .map(|(_, y)| page_height - y.value as f64)
             .filter(|value| value.is_finite())
-            .unwrap_or((y_top + y_bottom) / 2.0);
+            .unwrap_or(y_bottom - 0.2 * size);
         let x0 = if rotation == 0.0 { origin_x } else { loose_x0 };
         out.push(Char {
             text: unicode.to_string(),
