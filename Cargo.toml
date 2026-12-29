@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["crates/pdftoall-render"]
+exclude = ["desktop"]
+
+[workspace.package]
+version = "0.1.43"
+edition = "2021"
+license = "MIT"
