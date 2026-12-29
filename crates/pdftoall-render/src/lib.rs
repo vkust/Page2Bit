@@ -5,5 +5,7 @@
 pub mod flow;
 pub mod markdown;
 pub mod model;
+pub mod xlsx;
 
 pub use markdown::render_markdown;
+pub use xlsx::render_xlsx_bytes;
