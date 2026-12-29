@@ -609,6 +609,14 @@ fn api_end_to_end() {
         assert_eq!(detected.status, 200, "{:?}", detected.json());
         assert!(!detected.json()["scanned"].as_bool().unwrap());
         assert!(detected.json()["tables"].as_u64().unwrap() >= 2);
+        let bad_detect = post_multipart(
+            addr,
+            "/detect",
+            &[file_part("file", "bad.pdf", &b"not a pdf".repeat(30))],
+            &[],
+        );
+        assert_eq!(bad_detect.status, 422, "{:?}", bad_detect.json());
+        assert!(!bad_detect.json()["detail"].as_str().unwrap().is_empty());
         let converted = post_multipart(
             addr,
             "/convert",

@@ -449,6 +449,30 @@ fn unidoc_parse_convert_detect_sample() {
 }
 
 #[test]
+fn detect_counts_two_and_three_columns_on_corpus() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    if !unidoc_available() {
+        eprintln!("skipping: unidoc-engine not installed");
+        return;
+    }
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("benchmarks")
+        .join("corpus");
+    for (name, columns) in [("02_two_column.pdf", 2), ("07_three_column.pdf", 3)] {
+        let path = corpus.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let info = detect(&path.to_string_lossy()).unwrap();
+        assert_eq!(info.columns, columns, "{name}");
+        assert!(info.multi_column, "{name}");
+        assert!(!info.scanned, "{name}");
+    }
+}
+
+#[test]
 fn dominant_merged_table_detection() {
     use pdftoall_render::model::{Block, Document, Page, Table, TableCell};
     let cell = TableCell {

@@ -326,10 +326,11 @@
   - хук в `pipeline::convert`: для `docx` + `flow`, если `engine != "native"`, `source` — файл и
     есть непустые строки без `word_boxes`, документ клонируется и перед рендером вызывается
     `attach_word_positions` (как `render_docx` в Python; остальные форматы не затрагиваются).
-- Тест `tests/pipeline.rs::word_positions_are_attached_via_pdfium` (пропускается без UniDoc/PDFium):
-  на `samples/quarterly-review.pdf` проверяется наличие word boxes и совпадение их числа с числом
-  слов в заголовке. `cargo test --workspace` — **49 passed** (17 render + 32 pdftoall), fmt/clippy
-  чистые.
+- Тесты `tests/pipeline.rs::word_positions_are_attached_via_pdfium` (пропускается без UniDoc/PDFium;
+  на `samples/quarterly-review.pdf` проверяются word boxes и их число в заголовке) и
+  `detect_counts_two_and_three_columns_on_corpus` (2/3 колонки на `benchmarks/corpus`), плюс
+  `/detect` битого PDF в API-тесте. `cargo test --workspace` — **50 passed** (17 render + 33
+  pdftoall), fmt/clippy чистые.
 - Сравнение с Python (`parity_check.py`, UniDoc + установленный UniDoc-пак с `pdfium.dll`):
   - `plan.pdf` (скан) — flow-DOCX по-прежнему **EQUAL**; layout/XLSX/PPTX/MD всех проверенных
     файлов EQUAL;
