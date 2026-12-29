@@ -408,6 +408,10 @@
 - CI: в job `rust` добавлены установка `nfpm` и полная сборка Linux-пакетов
   (`build-linux.sh 0.1.43`, проверка `.deb`/`.rpm`/`.tar.gz` и содержимого `.deb`); шаблон
   `nfpm.yaml.in`/`render_nfpm.py` теперь поддерживают `PDFTOALL_DIST_DIR` (`@@DIST@@`).
+  Прогон `52611524636` (Ubuntu) — все jobs зелёные, собраны:
+  `pdftoall_0.1.43_amd64.deb` — 4 023 324 Б, `pdftoall-0.1.43-1.x86_64.rpm` — 4 007 429 Б,
+  `pdftoall-0.1.43-linux-x86_64.tar.gz` — 3 901 572 Б; `dpkg-deb -c` подтвердил
+  `usr/lib/pdftoall/pdftoall`; image/API-смоуки и `THIRD_PARTY_LICENSES.txt` (94 829 Б) прошли.
 
 ## Ограничения пилота
 
@@ -437,10 +441,11 @@
   `Content-Type`/`Content-Disposition` и коды ответов проверены сквозным тестом. Сервер
   однопоточный по соединению (один запрос на соединение, `Connection: close`), без TLS и
   access-логов uvicorn.
-- Rust-CLI/упаковка: `build-sidecar.ps1`, `build-windows.ps1` и `build-linux.sh` теперь собирают
-  Rust-бинарники; Python в build-скриптах остался только для `version.py`, `collect_rust_licenses.py`
-  и `render_nfpm.py`. Linux-скрипт локально на Windows не запускался (проверен на CI/Ubuntu и
-  синтаксически), релизные NSIS/MSI/пакеты с Rust-бинарниками ещё не публиковались.
+- Rust-CLI/упаковка: `build-sidecar.ps1`, `build-windows.ps1` и `build-linux.sh` собирают
+  Rust-бинарники; Python в build-скриптах остался только для `version.py`,
+  `collect_rust_licenses.py` и `render_nfpm.py`. Linux-пакеты проверены сборкой в CI/Ubuntu
+  (run `52611524636`), Windows NSIS — чистой установкой на этой машине (пилот 10), MSI —
+  административным извлечением; релизные артефакты с Rust-бинарниками ещё не публиковались.
 - Portable Rust CLI, как и раньше Python CLI без десктопа, для PDF/OCR требует установленный
   UniDoc-пакет (`auto` без него возвращает понятную ошибку); `-e native` для изображений работает
   без UniDoc, а для PDF в Rust использует UniDoc-пайплайн.
