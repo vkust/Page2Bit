@@ -10,6 +10,7 @@ pub mod libreoffice;
 pub mod pipeline;
 pub mod unidoc;
 pub mod unidoc_pack;
+pub mod word_positions;
 
 pub use error::{ErrorKind, PdftoallError, Result};
 pub use libreoffice::convert_with_libreoffice;

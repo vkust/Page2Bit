@@ -266,7 +266,9 @@ def main() -> int:
                         print(f"  {mode} {fmt}: DIFF {diffs[:3]}")
                         failures += 1
                     else:
-                        print(f"  {mode} {fmt}: KNOWN-DIFF (flow word boxes) {diffs[:1]}")
+                        print(
+                            f"  {mode} {fmt}: KNOWN-DIFF (flow PDFium vs pdfplumber word boxes) {diffs[:1]}"
+                        )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("PARITY OK" if failures == 0 else f"PARITY FAILURES: {failures}")

@@ -300,15 +300,49 @@
   `nfpm` (deb/rpm) и tar.gz.
 - Новый `packaging/collect_rust_licenses.py`: обходит граф зависимостей workspace через
   `cargo metadata --locked`, читает LICENSE*/NOTICE* из registry-исходников (fallback — SPDX
-  expression), детерминированно пишет `THIRD_PARTY_LICENSES.txt` (локально 72 696 Б, 131 крейт).
+  expression), детерминированно пишет `THIRD_PARTY_LICENSES.txt` (после пилота 8 — 96 872 Б).
 - `.github/workflows/release.yml`: в jobs `linux`/`windows` добавлен Rust toolchain; убраны
   `pip install pyinstaller` и `pip install -e ".[api]"`; на Linux добавлены `pkg-config`/
   `libssl-dev` для native-tls; Python остаётся только для `version.py`, сборщика лицензий и
   `render_nfpm.py`.
 - Проверено локально (GNU-тулчейн, `-OutputRoot` в temp): `build-windows.ps1 -Version 0.1.43
-  -Triple x86_64-pc-windows-gnu` → `pdftoall.exe` 16 006 388 Б, image-смоук (docx/pptx/xlsx/md),
-  API-смоук, zip `pdftoall-0.1.43-windows-x64.zip` — 5 329 112 Б (вместо ~47 МБ PyInstaller).
+  -Triple x86_64-pc-windows-gnu` → `pdftoall.exe` 19 613 001 Б (с `pdfium-render` после пилота 8),
+  image-смоук (docx/pptx/xlsx/md), API-смоук, zip `pdftoall-0.1.43-windows-x64.zip` — 6 120 783 Б
+  (вместо ~47 МБ PyInstaller).
 - `README.md`/`README.en.md`/`desktop/README.md` обновлены под Rust-sidecar и Rust-сборки.
+
+## Сделано (пилот 8: word positions через PDFium для flow-DOCX)
+
+- `crates/pdftoall/src/word_positions.rs` — порт `ingest.attach_word_positions` на Rust с
+  динамической загрузкой PDFium (`pdfium-render = "=0.9.4"`, та же версия/ABI, что у UniDoc):
+  - поиск библиотеки: `PDFIUM_PATH` → рядом с `unidoc-engine` → каталог UniDoc-пака →
+    рядом с исполняемым файлом; если библиотеки нет — шаг молча пропускается;
+  - извлечение символов PDFium (`text.chars()`: unicode, loose/tight bounds, `scaled_font_size`,
+    `angle_degrees`, `font_name`), поворот в top-left координаты страницы;
+  - перенесены `_line_space_flags`, `_has_space_glyph_between`, `_rebuild_line_runs_with_spaces`,
+    `_apply_char_rises_to_runs`, `_enrich_line_from_chars` (word_boxes, восстановление пробелов,
+    rise-стили), `_lines_from_chars`/повёрнутые строки для ячеек таблиц, `cell.text_top_offset`,
+    `cell.line_word_boxes`; строки/картинки/таблицы и rotated-страницы обрабатываются как в Python;
+  - хук в `pipeline::convert`: для `docx` + `flow`, если `engine != "native"`, `source` — файл и
+    есть непустые строки без `word_boxes`, документ клонируется и перед рендером вызывается
+    `attach_word_positions` (как `render_docx` в Python; остальные форматы не затрагиваются).
+- Тест `tests/pipeline.rs::word_positions_are_attached_via_pdfium` (пропускается без UniDoc/PDFium):
+  на `samples/quarterly-review.pdf` проверяется наличие word boxes и совпадение их числа с числом
+  слов в заголовке. `cargo test --workspace` — **49 passed** (17 render + 32 pdftoall), fmt/clippy
+  чистые.
+- Сравнение с Python (`parity_check.py`, UniDoc + установленный UniDoc-пак с `pdfium.dll`):
+  - `plan.pdf` (скан) — flow-DOCX по-прежнему **EQUAL**; layout/XLSX/PPTX/MD всех проверенных
+    файлов EQUAL;
+  - `sample/quarterly-review.pdf` flow: 45 абзацев, 39 полностью идентичны; отличия — 3 строки
+    маркированных списков (Rust сопоставил ZapfDingbats-буллет через PDFium и строит точный
+    word-box план с трекингом, Python pdfplumber видит глиф `l` вместо `●`, не привязывает
+    word boxes и ставит таб) и 2 абзаца с расхождением `w:spacing` на 1 twip;
+  - `document_1.pdf` flow: DOM отличается только одним `w:position` (rise 1 vs 2 из-за
+    несовпадения bbox PDFium/pdfplumber) и байтами фонового PNG (перекодирование, пиксели равны);
+  - `aerodynamics04.pdf` flow: вместо прежнего структурного расхождения (216 vs 184 абзаца)
+    осталось отличие в `w:spacing` первого inline-параграфа; текст/страницы/таблицы совпадают.
+- `parity_check.py` по-прежнему помечает flow-DOCX цифровых PDF как `KNOWN-DIFF` (числовые
+  отличия PDFium vs pdfplumber), с `--strict-flow` — ошибка.
 
 ## Ограничения пилота
 
@@ -318,12 +352,13 @@
   против 0/0/true у Python pdfplumber), а счётчик символов цифровых PDF может отличаться
   (`aerodynamics04`: 21956 против 22901) — остальные поля (`pages`, `tables`, `scanned`,
   `columns`, `multi_column`, `dominant_merged_table`, `recommended_engine`) совпадают.
-- DOCX UniDoc flow на **цифровых** PDF: Python-рендер (`_render_flow_docx`) перед вёрсткой
-  вызывает `attach_word_positions` (pdfplumber): добавляет `line.word_boxes`, восстанавливает
-  потерянные пробелы и rise-стили из текстового слоя PDF. В Rust этот шаг не портирован
-  (нет извлечения символов из PDF), поэтому для UniDoc-документов с текстовым слоем токенные
-  интервалы/rise в flow могут отличаться от Python (структура, страницы, таблицы, текст
-  сохраняются; для OCR-сканов без текстового слоя и для native парсера паритет полный).
+- DOCX UniDoc flow на **цифровых** PDF: `attach_word_positions` портирован (PDFium из
+  `PDFIUM_PATH`/UniDoc-пака); при отсутствии `pdfium.dll` шаг пропускается (как Python без
+  pdfplumber). Точный побайтовый DOM flow-DOCX на цифровых PDF не гарантируется: PDFium и
+  pdfplumber дают немного разные bbox символов (отличия `w:spacing` на 1–3 twip, `w:position`
+  на 1 pt, и буллеты ZapfDingbats, которые PDFium распознаёт как `●`, а pdfplumber — как `l`),
+  поэтому `parity_check.py --strict-flow` на таких файлах сообщает отличия; для OCR-сканов и
+  изображений flow-DOCX совпадает полностью.
 - Rust-XLSX проверен через openpyxl; открытие именно Microsoft Excel для Rust-файла ещё не
   проверялось (тема/доп. свойства не генерируются — только обязательные части пакета).
 - Rust-PPTX: визуальный предпросмотр `desktop/web/pptx-preview.js` на Rust-файлах отдельно не
@@ -366,7 +401,8 @@ cargo test
 1. Собрать релизные артефакты с Rust-бинарниками (NSIS/MSI + Windows zip + Linux deb/rpm/tar.gz),
    проверить установку на чистой машине; затем решить вопрос удаления Python-реализации
    рендереров/API/CLI/jobs из поставки (сейчас Python остаётся эталоном и набором parity-тестов).
-2. Портировать `attach_word_positions` (извлечение символов/word boxes из текстового слоя PDF) или
-   получать word boxes из UniDoc, чтобы UniDoc-flow на цифровых PDF совпадал с Python.
+2. Устранить остаточные отличия flow-DOCX на цифровых PDF (PDFium vs pdfplumber bbox/rise/буллеты)
+   или получать word boxes напрямую из UniDoc; сейчас `attach_word_positions` уже портирован через
+   PDFium и даёт близкий, но не побайтовый DOM.
 3. Решить судьбу `native`/`ingest.py` (диагностический парсер) и `detect()` на pdfplumber; включить
    `crates/pdftoall/scripts/parity_check.py` в CI как отдельный job с UniDoc-бинарником.

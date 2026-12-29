@@ -186,8 +186,16 @@ pub fn convert(
         let target_str = target.to_string_lossy().into_owned();
         match fmt.as_str() {
             "docx" => {
-                let bytes =
-                    render_docx_mode_bytes(&doc, &docx_mode).map_err(PdftoallError::value)?;
+                let bytes = if docx_mode == "flow"
+                    && crate::word_positions::needs_word_positions(&doc)
+                {
+                    let mut render_doc = doc.clone();
+                    let source = render_doc.source.clone();
+                    crate::word_positions::attach_word_positions(&mut render_doc, &source);
+                    render_docx_mode_bytes(&render_doc, &docx_mode).map_err(PdftoallError::value)?
+                } else {
+                    render_docx_mode_bytes(&doc, &docx_mode).map_err(PdftoallError::value)?
+                };
                 fs::write(&target, bytes).map_err(|err| PdftoallError::io(err.to_string()))?;
             }
             "pptx" => {

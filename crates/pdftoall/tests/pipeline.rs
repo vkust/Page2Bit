@@ -54,6 +54,29 @@ fn produced_path(produced: &[(String, String)], format: &str) -> String {
         .unwrap_or_else(|| panic!("missing format {format}"))
 }
 
+/// Concatenate all `<w:t>` text nodes in a `word/document.xml` string.
+fn document_xml_text(xml: &str) -> String {
+    let mut text = String::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<w:t") {
+        let after_name = &rest[start..];
+        let Some(open_end) = after_name.find('>') else {
+            break;
+        };
+        if after_name[..open_end].contains('/') {
+            rest = &after_name[open_end + 1..];
+            continue;
+        }
+        let content_start = start + open_end + 1;
+        let Some(close) = rest[content_start..].find("</w:t>") else {
+            break;
+        };
+        text.push_str(&rest[content_start..content_start + close]);
+        rest = &rest[content_start + close + 6..];
+    }
+    text
+}
+
 #[test]
 fn image_native_renders_all_formats_and_detects() {
     let tmp = tempfile::tempdir().unwrap();
@@ -293,6 +316,45 @@ fn image_to_pdf_is_readable_by_unidoc() {
 }
 
 #[test]
+fn word_positions_are_attached_via_pdfium() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    if !unidoc_available() || !pdftoall::word_positions::pdfium_available() {
+        eprintln!("skipping: unidoc-engine or PDFium library not installed");
+        return;
+    }
+    let src = sample_pdf().to_string_lossy().into_owned();
+    let mut doc = parse(&src, "unidoc").unwrap();
+    assert!(pdftoall::word_positions::needs_word_positions(&doc));
+    let lines_before: usize = doc
+        .pages
+        .iter()
+        .flat_map(|page| page.blocks.iter())
+        .flat_map(|block| block.lines.iter())
+        .filter(|line| !line.text.trim().is_empty())
+        .count();
+    assert!(lines_before > 0);
+    pdftoall::word_positions::attach_word_positions(&mut doc, &src);
+    let with_boxes: Vec<&pdftoall_render::model::TextLine> = doc
+        .pages
+        .iter()
+        .flat_map(|page| page.blocks.iter())
+        .flat_map(|block| block.lines.iter())
+        .filter(|line| !line.word_boxes.is_empty())
+        .collect();
+    assert!(!with_boxes.is_empty());
+    let heading = with_boxes
+        .iter()
+        .find(|line| line.text.contains("Quarterly Operations Review"))
+        .expect("heading line carries word boxes");
+    assert_eq!(
+        heading.word_boxes.len(),
+        heading.text.split_whitespace().count()
+    );
+    // Non-empty lines should mostly be matched; unmatched ones simply keep no boxes.
+    assert!(with_boxes.len() >= lines_before / 2);
+}
+
+#[test]
 fn unidoc_parse_convert_detect_sample() {
     let _lock = ENV_LOCK.lock().unwrap();
     if !unidoc_available() {
@@ -355,8 +417,10 @@ fn unidoc_parse_convert_detect_sample() {
     }
     let docx = PathBuf::from(produced_path(&produced, "docx"));
     let xml = zip_text(&docx, "word/document.xml");
-    assert!(xml.contains("Quarterly Operations Review"));
-    assert!(xml.contains("Highlights"));
+    let flow_text = document_xml_text(&xml);
+    let normalized: String = flow_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(normalized.contains("Quarterly Operations Review"));
+    assert!(normalized.contains("Highlights"));
     let md = fs::read_to_string(produced_path(&produced, "md")).unwrap();
     assert!(md.starts_with("# Quarterly Operations Review"));
     assert!(md.contains("Highlights"));
