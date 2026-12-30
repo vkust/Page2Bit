@@ -177,3 +177,41 @@ fn remove_clear_and_thumbnail_keys() {
     assert_eq!(cache.total_bytes(), 0);
     assert!(cache.get(&thumb).is_none());
 }
+
+#[test]
+fn remove_page_drops_every_rotation_and_thumbnail_for_that_page() {
+    let ctx = Context::default();
+    let mut cache = LruTextureCache::new(1000);
+    let page_a_0 = page_key(1, 0, 1333);
+    let page_a_90 = page_key(1, 90, 1333);
+    let thumb_a = CacheKey::Thumbnail {
+        page_id: PageId(1),
+        rotation: 0,
+    };
+    let page_b = page_key(2, 0, 1333);
+    let thumb_b = CacheKey::Thumbnail {
+        page_id: PageId(2),
+        rotation: 0,
+    };
+    cache.insert(page_a_0.clone(), texture(&ctx, "a0"), 100);
+    cache.insert(page_a_90.clone(), texture(&ctx, "a90"), 40);
+    cache.insert(thumb_a.clone(), texture(&ctx, "ta"), 10);
+    cache.insert(page_b.clone(), texture(&ctx, "b0"), 70);
+    cache.insert(thumb_b.clone(), texture(&ctx, "tb"), 5);
+    assert_eq!(cache.len(), 5);
+    assert_eq!(cache.total_bytes(), 225);
+
+    assert_eq!(cache.remove_page(PageId(1)), 3);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.total_bytes(), 75);
+    assert!(cache.get(&page_a_0).is_none());
+    assert!(cache.get(&page_a_90).is_none());
+    assert!(cache.get(&thumb_a).is_none());
+    assert!(cache.get(&page_b).is_some());
+    assert!(cache.get(&thumb_b).is_some());
+
+    // Removing an unknown page leaves everything intact.
+    assert_eq!(cache.remove_page(PageId(99)), 0);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.total_bytes(), 75);
+}

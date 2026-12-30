@@ -1,18 +1,24 @@
-//! eframe application: tabs, toolbar, continuous page canvas, status bar,
-//! error dialog and worker event handling.
+//! eframe application: tabs, toolbar, thumbnail sidebar, continuous page
+//! canvas, page operations, undo/redo, save, close prompts, status bar, error
+//! dialog and worker event handling.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eframe::CreationContext;
 use egui::{
-    Align2, Button, Color32, ColorImage, Context, DragValue, FontId, Frame, Key, Label, Layout,
-    Modal, Rect, RichText, ScrollArea, Sense, Stroke, ThemePreference, Ui, Vec2,
+    pos2, Align2, Button, Color32, ColorImage, Context, CursorIcon, DragValue, FontId, Frame, Id,
+    Key, Label, Layout, Modal, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
+    ThemePreference, Ui, Vec2, ViewportCommand,
 };
-use page2bit_core::page_set::SourceInfo;
+use page2bit_core::page_set::{save_plan, PageId, SavePlan, SourceInfo};
 use page2bit_core::pdf_view::RenderedPage;
 use page2bit_viewer::cache::CacheKey;
+use page2bit_viewer::thumbnails::{
+    fit_thumbnail_size, reorder_destination, thumbnail_cache_key, THUMBNAIL_CELL_HEIGHT,
+    THUMBNAIL_HEIGHT_PX, THUMBNAIL_IMAGE_BOX_HEIGHT, THUMBNAIL_LABEL_HEIGHT,
+};
 use page2bit_viewer::view::{
     clamp_zoom, current_page_at, effective_rotation, fit_zoom, page_layout, visible_page_range,
     FitMode, PIXELS_PER_POINT,
@@ -21,10 +27,18 @@ use page2bit_viewer::worker::{
     rerender_allowed, PdfWorker, WorkerCommand, WorkerEvent, WorkerPage,
 };
 
-use crate::tab::{base_sizes_and_rotations, page_scale_q, worker_page_for, DocumentTab};
+use crate::tab::{
+    base_sizes_and_rotations, file_title, page_scale_q, thumbnail_worker_page, worker_page_for,
+    DocumentTab,
+};
 
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 const EMPTY_STATE_ICON_SIZE: f32 = 18.0;
+const INPUT_EXTENSIONS: [&str; 9] = [
+    "pdf", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif",
+];
+const PDF_EXTENSIONS: [&str; 1] = ["pdf"];
+const IMAGE_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"];
 
 pub struct Page2BitApp {
     worker: PdfWorker,
@@ -32,13 +46,74 @@ pub struct Page2BitApp {
     active: usize,
     next_request_id: u64,
     next_tab_id: u64,
-    /// In-flight probe requests: request id -> tab id.
+    /// In-flight tab-opening probes: request id -> tab id.
     pending_probes: HashMap<u64, u64>,
+    /// In-flight reload probes after a save overwrote a source file.
+    pending_reloads: HashMap<u64, ReloadProbe>,
     /// In-flight page renders: request id -> tab id.
     pending_renders: HashMap<u64, u64>,
+    /// In-flight thumbnail renders: request id -> tab id.
+    pending_thumbnails: HashMap<u64, u64>,
+    /// In-flight PDF writes (save/save as/extract): request id -> context.
+    pending_writes: HashMap<u64, PendingWrite>,
+    /// In-flight probes triggered by Insert/Append file.
+    pending_inserts: HashMap<u64, PendingInsert>,
+    /// Sequential Insert/Append file queues (one in-flight probe per tab).
+    insert_batches: Vec<InsertBatch>,
+    /// Unsaved-changes close confirmation modal.
+    close_prompt: Option<ClosePrompt>,
+    /// Tabs that should close once their in-flight save succeeds.
+    close_after_save: HashSet<u64>,
+    /// True while a "save all dirty tabs then close the window" flow runs.
+    close_window_after_saves: bool,
+    notice: Option<String>,
     error_dialog: Option<String>,
     last_error: Option<String>,
     theme: ThemePreference,
+}
+
+struct ReloadProbe {
+    tab_id: u64,
+    path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileInsertMode {
+    InsertAfterSelection,
+    Append,
+}
+
+struct PendingInsert {
+    tab_id: u64,
+    mode: FileInsertMode,
+}
+
+struct InsertBatch {
+    tab_id: u64,
+    mode: FileInsertMode,
+    remaining: VecDeque<PathBuf>,
+    request_id: Option<u64>,
+}
+
+enum WriteKind {
+    Save { path: PathBuf },
+    Extract,
+}
+
+struct PendingWrite {
+    tab_id: u64,
+    kind: WriteKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CloseTarget {
+    Tab(u64),
+    Window,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClosePrompt {
+    target: CloseTarget,
 }
 
 enum Action {
@@ -52,6 +127,26 @@ enum Action {
     StepPage(isize),
     GotoPage(usize),
     ToggleTheme,
+    Save,
+    SaveAs,
+    Undo,
+    Redo,
+    SelectAll,
+    DeleteSelected,
+    RotatePages(i32),
+    DuplicateSelected,
+    ExtractSelected,
+    InsertFile,
+    AppendFile,
+    SelectPage {
+        index: usize,
+        ctrl: bool,
+        shift: bool,
+    },
+    MovePage {
+        from: usize,
+        to: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -60,6 +155,9 @@ struct ToolbarInfo {
     fit: FitMode,
     current_page: usize,
     page_count: usize,
+    loaded: bool,
+    has_selection: bool,
+    saving: bool,
 }
 
 struct TabHeader {
@@ -78,6 +176,7 @@ struct StatusInfo {
     title: String,
     loading: bool,
     pending: bool,
+    notice: Option<String>,
     last_error: Option<String>,
 }
 
@@ -85,6 +184,18 @@ struct CanvasEnv<'a> {
     worker: &'a PdfWorker,
     pending_renders: &'a mut HashMap<u64, u64>,
     next_request_id: &'a mut u64,
+}
+
+struct SidebarEnv<'a> {
+    worker: &'a PdfWorker,
+    pending_thumbnails: &'a mut HashMap<u64, u64>,
+    next_request_id: &'a mut u64,
+}
+
+#[derive(Clone)]
+struct ThumbnailDrag {
+    tab_id: u64,
+    from: usize,
 }
 
 struct KeyPresses {
@@ -98,6 +209,13 @@ struct KeyPresses {
     fit_page: bool,
     prev_page: bool,
     next_page: bool,
+    save: bool,
+    save_as: bool,
+    undo: bool,
+    redo: bool,
+    select_all: bool,
+    delete_selected: bool,
+    clear_selection: bool,
 }
 
 impl Page2BitApp {
@@ -114,7 +232,16 @@ impl Page2BitApp {
             next_request_id: 0,
             next_tab_id: 0,
             pending_probes: HashMap::new(),
+            pending_reloads: HashMap::new(),
             pending_renders: HashMap::new(),
+            pending_thumbnails: HashMap::new(),
+            pending_writes: HashMap::new(),
+            pending_inserts: HashMap::new(),
+            insert_batches: Vec::new(),
+            close_prompt: None,
+            close_after_save: HashSet::new(),
+            close_window_after_saves: false,
+            notice: None,
             error_dialog: None,
             last_error: None,
             theme: ThemePreference::System,
@@ -149,17 +276,9 @@ impl Page2BitApp {
     fn open_dialog(&mut self) {
         let files = rfd::FileDialog::new()
             .set_title("Открыть PDF или изображения")
-            .add_filter(
-                "PDF и изображения",
-                &[
-                    "pdf", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif",
-                ],
-            )
-            .add_filter("PDF", &["pdf"])
-            .add_filter(
-                "Изображения",
-                &["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif"],
-            )
+            .add_filter("PDF и изображения", &INPUT_EXTENSIONS)
+            .add_filter("PDF", &PDF_EXTENSIONS)
+            .add_filter("Изображения", &IMAGE_EXTENSIONS)
             .pick_files();
         if let Some(paths) = files {
             for path in paths {
@@ -189,7 +308,24 @@ impl Page2BitApp {
             self.worker.send(WorkerCommand::CloseSource { path });
         }
         self.pending_probes.retain(|_, id| *id != tab_id);
+        self.pending_reloads
+            .retain(|_, reload| reload.tab_id != tab_id);
         self.pending_renders.retain(|_, id| *id != tab_id);
+        self.pending_thumbnails.retain(|_, id| *id != tab_id);
+        self.pending_inserts
+            .retain(|_, pending| pending.tab_id != tab_id);
+        self.insert_batches.retain(|batch| batch.tab_id != tab_id);
+        self.pending_writes
+            .retain(|_, pending| pending.tab_id != tab_id);
+        self.close_after_save.remove(&tab_id);
+        if matches!(
+            &self.close_prompt,
+            Some(ClosePrompt {
+                target: CloseTarget::Tab(id)
+            }) if *id == tab_id
+        ) {
+            self.close_prompt = None;
+        }
         if self.tabs.is_empty() {
             self.active = 0;
             return;
@@ -208,6 +344,32 @@ impl Page2BitApp {
                 tab.invalidate();
             }
         }
+    }
+
+    fn close_tab_by_id(&mut self, tab_id: u64) {
+        if let Some(index) = self.find_tab_index(tab_id) {
+            self.close_tab(index);
+        }
+    }
+
+    fn close_all_tabs(&mut self) {
+        while !self.tabs.is_empty() {
+            self.close_tab(self.tabs.len() - 1);
+        }
+    }
+
+    fn dirty_tab_ids(&self) -> Vec<u64> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.loading_probe.is_none() && tab.session.dirty())
+            .map(|tab| tab.id)
+            .collect()
+    }
+
+    fn saving_in_flight(&self, tab_id: u64) -> bool {
+        self.pending_writes.values().any(|pending| {
+            pending.tab_id == tab_id && matches!(pending.kind, WriteKind::Save { .. })
+        })
     }
 
     fn goto_page(&mut self, index: usize) {
@@ -239,7 +401,7 @@ impl Page2BitApp {
         match action {
             Action::OpenDialog => self.open_dialog(),
             Action::ActivateTab(index) => self.activate_tab(index),
-            Action::CloseTab(index) => self.close_tab(index),
+            Action::CloseTab(index) => self.request_close_tab(index),
             Action::ZoomDelta(delta) => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     if tab.session.page_count() > 0 {
@@ -287,11 +449,31 @@ impl Page2BitApp {
                 };
                 ctx.set_theme(self.theme);
             }
+            Action::Save => self.save_active(false),
+            Action::SaveAs => self.save_active(true),
+            Action::Undo => self.history_step(false),
+            Action::Redo => self.history_step(true),
+            Action::SelectAll => self.select_all_active(),
+            Action::DeleteSelected => self.delete_selected(),
+            Action::RotatePages(delta) => self.rotate_selected_pages(delta),
+            Action::DuplicateSelected => self.duplicate_selected(),
+            Action::ExtractSelected => self.extract_selected(),
+            Action::InsertFile => self.open_insert_dialog(FileInsertMode::InsertAfterSelection),
+            Action::AppendFile => self.open_insert_dialog(FileInsertMode::Append),
+            Action::SelectPage { index, ctrl, shift } => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    if tab.loading_probe.is_none() && index < tab.session.page_count() {
+                        tab.selection.click(index, ctrl, shift);
+                    }
+                }
+            }
+            Action::MovePage { from, to } => self.move_selected_page(from, to),
         }
     }
 
     fn show_error(&mut self, message: String) {
         self.last_error = Some(message.clone());
+        self.notice = None;
         match &mut self.error_dialog {
             Some(existing) => {
                 if !existing.split("\n\n").any(|part| part == message) {
@@ -301,6 +483,832 @@ impl Page2BitApp {
             }
             None => self.error_dialog = Some(message),
         }
+    }
+
+    fn select_all_active(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if tab.loading_probe.is_none() {
+                let total = tab.session.page_count();
+                tab.selection.select_all(total);
+            }
+        }
+    }
+
+    fn clear_selection_active(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.selection.clear();
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        let outcome: Result<Option<usize>, String> = (|| {
+            let Some(tab) = self.tabs.get_mut(self.active) else {
+                return Ok(None);
+            };
+            if tab.loading_probe.is_some() {
+                return Ok(None);
+            }
+            let count = tab.session.page_count();
+            let indices: Vec<usize> = tab
+                .selection
+                .selected()
+                .iter()
+                .copied()
+                .filter(|&index| index < count)
+                .collect();
+            if indices.is_empty() {
+                return Ok(None);
+            }
+            let removed_ids: Vec<PageId> = indices
+                .iter()
+                .filter_map(|&index| tab.session.pages().get(index).map(|page| page.id))
+                .collect();
+            let old_current = tab.view.current_page;
+            let removed = tab.session.delete(&indices).map_err(|err| err.message)?;
+            if removed == 0 {
+                return Ok(None);
+            }
+            tab.clear_page_cache(&removed_ids);
+            let new_count = tab.session.page_count();
+            tab.selection.after_delete(new_count);
+            let removed_before = indices.iter().filter(|&&index| index < old_current).count();
+            let adjusted = old_current.saturating_sub(removed_before);
+            tab.view.current_page = if new_count == 0 {
+                0
+            } else {
+                adjusted.min(new_count - 1)
+            };
+            tab.page_goto = if new_count == 0 {
+                None
+            } else {
+                Some(tab.view.current_page)
+            };
+            tab.invalidate();
+            Ok(Some(removed))
+        })();
+        match outcome {
+            Ok(Some(removed)) => self.notice = Some(format!("Удалено страниц: {removed}")),
+            Ok(None) => {}
+            Err(message) => self.show_error(format!("Не удалось удалить страницы:\n{message}")),
+        }
+    }
+
+    fn rotate_selected_pages(&mut self, delta: i32) {
+        let outcome: Result<Option<usize>, String> = (|| {
+            let Some(tab) = self.tabs.get_mut(self.active) else {
+                return Ok(None);
+            };
+            if tab.loading_probe.is_some() {
+                return Ok(None);
+            }
+            let count = tab.session.page_count();
+            let indices: Vec<usize> = tab
+                .selection
+                .selected()
+                .iter()
+                .copied()
+                .filter(|&index| index < count)
+                .collect();
+            if indices.is_empty() {
+                return Ok(None);
+            }
+            let rotated_ids: Vec<PageId> = indices
+                .iter()
+                .filter_map(|&index| tab.session.pages().get(index).map(|page| page.id))
+                .collect();
+            tab.session
+                .rotate(&indices, delta)
+                .map_err(|err| err.message)?;
+            // Textures and thumbnails are keyed by page id + rotation: drop the
+            // old rotation's entries so they do not linger until LRU eviction.
+            tab.clear_page_cache(&rotated_ids);
+            tab.invalidate();
+            Ok(Some(indices.len()))
+        })();
+        match outcome {
+            Ok(Some(rotated)) => self.notice = Some(format!("Повёрнуто страниц: {rotated}")),
+            Ok(None) => {}
+            Err(message) => self.show_error(format!("Не удалось повернуть страницы:\n{message}")),
+        }
+    }
+
+    fn duplicate_selected(&mut self) {
+        let outcome: Result<Option<usize>, String> = (|| {
+            let Some(tab) = self.tabs.get_mut(self.active) else {
+                return Ok(None);
+            };
+            if tab.loading_probe.is_some() {
+                return Ok(None);
+            }
+            let count = tab.session.page_count();
+            let indices: Vec<usize> = tab
+                .selection
+                .selected()
+                .iter()
+                .copied()
+                .filter(|&index| index < count)
+                .collect();
+            if indices.is_empty() {
+                return Ok(None);
+            }
+            tab.session.duplicate(&indices).map_err(|err| err.message)?;
+            let new_count = tab.session.page_count();
+            // PageSet::duplicate inserts each copy right after its original;
+            // with sorted selected indices s_k the copy of s_k lands at
+            // s_k + k + 1. Select the new copies so a repeat duplicates them.
+            let duplicates: Vec<usize> = indices
+                .iter()
+                .enumerate()
+                .map(|(offset, &index)| index + 1 + offset)
+                .filter(|&index| index < new_count)
+                .collect();
+            tab.selection.clear();
+            if let Some(&first) = duplicates.first() {
+                tab.selection.click(first, false, false);
+                for &index in &duplicates[1..] {
+                    tab.selection.click(index, true, false);
+                }
+            }
+            tab.invalidate();
+            Ok(Some(duplicates.len()))
+        })();
+        match outcome {
+            Ok(Some(duplicated)) => {
+                self.notice = Some(format!("Дублировано страниц: {duplicated}"))
+            }
+            Ok(None) => {}
+            Err(message) => self.show_error(format!("Не удалось дублировать страницы:\n{message}")),
+        }
+    }
+
+    /// Undo (`redo == false`) or redo (`redo == true`) the active session.
+    /// Selection is cleared; page textures whose page disappeared or changed
+    /// rotation are invalidated; surviving textures remain cached.
+    fn history_step(&mut self, redo: bool) {
+        let changed = (|| {
+            let Some(tab) = self.tabs.get_mut(self.active) else {
+                return false;
+            };
+            if tab.loading_probe.is_some() {
+                return false;
+            }
+            let before: Vec<(PageId, i32)> = tab
+                .session
+                .pages()
+                .iter()
+                .map(|page| (page.id, page.rotation.rem_euclid(360)))
+                .collect();
+            let changed = if redo {
+                tab.session.redo()
+            } else {
+                tab.session.undo()
+            };
+            if !changed {
+                return false;
+            }
+            let after: HashMap<PageId, i32> = tab
+                .session
+                .pages()
+                .iter()
+                .map(|page| (page.id, page.rotation.rem_euclid(360)))
+                .collect();
+            let stale: Vec<PageId> = before
+                .iter()
+                .filter(|(id, rotation)| after.get(id) != Some(rotation))
+                .map(|(id, _)| *id)
+                .collect();
+            tab.clear_page_cache(&stale);
+            tab.selection.clear();
+            let count = tab.session.page_count();
+            tab.view.current_page = if count == 0 {
+                0
+            } else {
+                tab.view.current_page.min(count - 1)
+            };
+            tab.page_goto = if count == 0 {
+                None
+            } else {
+                Some(tab.view.current_page)
+            };
+            tab.invalidate();
+            true
+        })();
+        if changed {
+            self.notice = None;
+        }
+    }
+
+    fn move_selected_page(&mut self, from: usize, to: usize) {
+        let outcome: Result<(), String> = (|| {
+            let Some(tab) = self.tabs.get_mut(self.active) else {
+                return Ok(());
+            };
+            if tab.loading_probe.is_some() {
+                return Ok(());
+            }
+            let count = tab.session.page_count();
+            if count == 0 || from >= count || to >= count || from == to {
+                return Ok(());
+            }
+            tab.session.move_page(from, to).map_err(|err| err.message)?;
+            tab.selection.after_move(from, to);
+            let old_current = tab.view.current_page.min(count - 1);
+            tab.view.current_page = moved_index(from, to, old_current);
+            tab.invalidate();
+            Ok(())
+        })();
+        if let Err(message) = outcome {
+            self.show_error(format!("Не удалось переместить страницу:\n{message}"));
+        }
+    }
+
+    fn save_active(&mut self, save_as: bool) {
+        let index = self.active;
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[index].loading_probe.is_some() {
+            return;
+        }
+        let tab_id = self.tabs[index].id;
+        if self.saving_in_flight(tab_id) {
+            return;
+        }
+        if self.tabs[index].session.page_count() == 0 {
+            self.show_error("Нечего сохранять: в документе нет страниц".to_string());
+            return;
+        }
+        // Save over the existing path only when it is a PDF; an opened image
+        // tab must never have its original PNG/JPEG overwritten with PDF bytes.
+        let existing_pdf_path = if save_as {
+            None
+        } else {
+            self.tabs[index]
+                .path
+                .clone()
+                .filter(|path| is_pdf_path(path))
+        };
+        let path = match existing_pdf_path {
+            Some(path) => path,
+            None => {
+                let default_name = default_save_name(&self.tabs[index]);
+                match ask_save_path("Сохранить PDF", &default_name) {
+                    Some(path) => path,
+                    None => return,
+                }
+            }
+        };
+        self.start_save_to(tab_id, path);
+    }
+
+    /// Build a SavePlan and send `WritePdf` for `tab_id` at `path`. Returns
+    /// `false` (after showing an error modal where appropriate) when nothing
+    /// was sent. Used by Save/Save As and by the close-confirmation flow.
+    fn start_save_to(&mut self, tab_id: u64, path: PathBuf) -> bool {
+        let Some(index) = self.find_tab_index(tab_id) else {
+            return false;
+        };
+        if self.saving_in_flight(tab_id) {
+            return false;
+        }
+        let tab = &self.tabs[index];
+        if tab.loading_probe.is_some() {
+            return false;
+        }
+        if tab.session.page_count() == 0 {
+            self.show_error("Нечего сохранять: в документе нет страниц".to_string());
+            return false;
+        }
+        let plan = match save_plan(&tab.session, None) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.show_error(format!("Не удалось сохранить PDF:\n{}", err.message));
+                return false;
+            }
+        };
+        self.send_write(tab_id, WriteKind::Save { path: path.clone() }, plan, path);
+        true
+    }
+
+    fn send_write(&mut self, tab_id: u64, kind: WriteKind, plan: SavePlan, out: PathBuf) -> u64 {
+        let request_id = self.alloc_request_id();
+        self.worker.send(WorkerCommand::WritePdf {
+            plan,
+            out,
+            request_id,
+        });
+        self.pending_writes
+            .insert(request_id, PendingWrite { tab_id, kind });
+        self.notice = Some("Сохранение PDF…".to_string());
+        request_id
+    }
+
+    fn extract_selected(&mut self) {
+        let index = self.active;
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[index].loading_probe.is_some() {
+            return;
+        }
+        let tab_id = self.tabs[index].id;
+        let count = self.tabs[index].session.page_count();
+        let selected: Vec<usize> = self.tabs[index]
+            .selection
+            .selected()
+            .iter()
+            .copied()
+            .filter(|&page| page < count)
+            .collect();
+        if selected.is_empty() {
+            self.notice = Some("Выделите страницы для извлечения".to_string());
+            return;
+        }
+        let subset = match self.tabs[index].session.extract(&selected) {
+            Ok(subset) => subset,
+            Err(err) => {
+                self.show_error(format!("Не удалось извлечь страницы:\n{}", err.message));
+                return;
+            }
+        };
+        let plan = match save_plan(&subset, None) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.show_error(format!("Не удалось извлечь страницы:\n{}", err.message));
+                return;
+            }
+        };
+        let default_name = default_extract_name(&self.tabs[index]);
+        let Some(path) = ask_save_path("Извлечь страницы в PDF", &default_name)
+        else {
+            return;
+        };
+        self.send_write(tab_id, WriteKind::Extract, plan, path);
+    }
+
+    fn open_insert_dialog(&mut self, mode: FileInsertMode) {
+        let index = self.active;
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[index].loading_probe.is_some() {
+            return;
+        }
+        let tab_id = self.tabs[index].id;
+        let title = match mode {
+            FileInsertMode::InsertAfterSelection => "Вставить PDF или изображения",
+            FileInsertMode::Append => "Добавить PDF или изображения",
+        };
+        let files = rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter("PDF и изображения", &INPUT_EXTENSIONS)
+            .add_filter("PDF", &PDF_EXTENSIONS)
+            .add_filter("Изображения", &IMAGE_EXTENSIONS)
+            .pick_files();
+        if let Some(paths) = files {
+            self.queue_insert_files(tab_id, mode, paths);
+        }
+    }
+
+    /// Queue files to be probed sequentially via the worker and inserted into
+    /// `tab_id`. Files are processed in the chosen order.
+    fn queue_insert_files(&mut self, tab_id: u64, mode: FileInsertMode, paths: Vec<PathBuf>) {
+        let paths: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        if paths.is_empty() || self.find_tab_index(tab_id).is_none() {
+            return;
+        }
+        self.insert_batches.push(InsertBatch {
+            tab_id,
+            mode,
+            remaining: paths.into_iter().collect(),
+            request_id: None,
+        });
+        self.pump_insert_batches();
+    }
+
+    fn pump_insert_batches(&mut self) {
+        let mut index = 0;
+        while index < self.insert_batches.len() {
+            if self.insert_batches[index].request_id.is_some() {
+                index += 1;
+                continue;
+            }
+            let tab_id = self.insert_batches[index].tab_id;
+            let ready = self
+                .find_tab_index(tab_id)
+                .is_some_and(|tab_index| self.tabs[tab_index].loading_probe.is_none());
+            if !ready {
+                self.insert_batches.remove(index);
+                continue;
+            }
+            let Some(path) = self.insert_batches[index].remaining.pop_front() else {
+                self.insert_batches.remove(index);
+                continue;
+            };
+            let mode = self.insert_batches[index].mode;
+            let request_id = self.alloc_request_id();
+            self.insert_batches[index].request_id = Some(request_id);
+            self.pending_inserts
+                .insert(request_id, PendingInsert { tab_id, mode });
+            self.worker
+                .send(WorkerCommand::ProbeSource { path, request_id });
+            index += 1;
+        }
+    }
+
+    fn on_insert_probed(
+        &mut self,
+        request_id: u64,
+        pending: PendingInsert,
+        path: PathBuf,
+        result: Result<SourceInfo, String>,
+    ) {
+        let Some(batch_index) = self
+            .insert_batches
+            .iter()
+            .position(|batch| batch.request_id == Some(request_id))
+        else {
+            return;
+        };
+        self.insert_batches[batch_index].request_id = None;
+        match result {
+            Err(message) => {
+                self.insert_batches[batch_index].remaining.clear();
+                self.show_error(format!(
+                    "Не удалось открыть файл {}:\n{message}",
+                    path.display()
+                ));
+            }
+            Ok(info) => {
+                let ready = self
+                    .find_tab_index(pending.tab_id)
+                    .is_some_and(|tab_index| self.tabs[tab_index].loading_probe.is_none());
+                if !ready {
+                    self.insert_batches[batch_index].remaining.clear();
+                } else {
+                    let outcome: Result<Option<usize>, String> = (|| {
+                        let Some(tab_index) = self.find_tab_index(pending.tab_id) else {
+                            return Ok(None);
+                        };
+                        let tab = &mut self.tabs[tab_index];
+                        let count = tab.session.page_count();
+                        let at = match pending.mode {
+                            FileInsertMode::Append => None,
+                            FileInsertMode::InsertAfterSelection => {
+                                let last_selected = tab
+                                    .selection
+                                    .selected()
+                                    .iter()
+                                    .copied()
+                                    .filter(|&index| index < count)
+                                    .max();
+                                last_selected.map(|last| (last + 1).min(count))
+                            }
+                        };
+                        let source_id = tab.session.add_source(info);
+                        let indices = match tab.session.insert_source(source_id, None, at) {
+                            Ok(indices) => indices,
+                            Err(err) => {
+                                return Err(format!(
+                                    "Не удалось вставить файл {}:\n{}",
+                                    path.display(),
+                                    err.message
+                                ));
+                            }
+                        };
+                        if indices.is_empty() {
+                            return Ok(None);
+                        }
+                        let first = indices[0];
+                        let last = *indices.last().unwrap_or(&first);
+                        tab.selection.clear();
+                        tab.selection.click(first, false, false);
+                        if last > first {
+                            tab.selection.click(last, false, true);
+                        }
+                        tab.page_goto = Some(first);
+                        tab.view.current_page = first;
+                        tab.invalidate();
+                        Ok(Some(indices.len()))
+                    })();
+                    match outcome {
+                        Ok(Some(inserted)) => {
+                            self.notice = Some(format!("Добавлено страниц: {inserted}"));
+                        }
+                        Ok(None) => {}
+                        Err(message) => {
+                            self.insert_batches[batch_index].remaining.clear();
+                            self.show_error(message);
+                        }
+                    }
+                }
+            }
+        }
+        self.pump_insert_batches();
+    }
+
+    fn reload_tabs_referencing(&mut self, path: &Path) {
+        let tab_ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.source_paths()
+                    .iter()
+                    .any(|source| same_path(source, path))
+            })
+            .map(|tab| tab.id)
+            .collect();
+        for tab_id in tab_ids {
+            let request_id = self.alloc_request_id();
+            if let Some(index) = self.find_tab_index(tab_id) {
+                let tab = &mut self.tabs[index];
+                tab.loading_probe = Some(request_id);
+                tab.invalidate();
+            }
+            self.pending_reloads.insert(
+                request_id,
+                ReloadProbe {
+                    tab_id,
+                    path: path.to_path_buf(),
+                },
+            );
+            self.worker.send(WorkerCommand::ProbeSource {
+                path: path.to_path_buf(),
+                request_id,
+            });
+        }
+    }
+
+    fn on_reload_probed(
+        &mut self,
+        reload: ReloadProbe,
+        path: PathBuf,
+        result: Result<SourceInfo, String>,
+    ) {
+        let Some(index) = self.find_tab_index(reload.tab_id) else {
+            return;
+        };
+        match result {
+            Ok(info) => {
+                let outcome = self.tabs[index].replace_with_saved_source(info, reload.path.clone());
+                match outcome {
+                    Ok(()) => {
+                        self.notice = Some(format!("Сохранено: {}", reload.path.display()));
+                    }
+                    Err(message) => {
+                        self.tabs[index].loading_probe = None;
+                        self.show_error(format!(
+                            "Не удалось переоткрыть файл {}:\n{message}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            Err(message) => {
+                self.tabs[index].loading_probe = None;
+                self.show_error(format!(
+                    "Не удалось переоткрыть файл {} после сохранения:\n{message}",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    fn on_pdf_written(
+        &mut self,
+        ctx: &Context,
+        request_id: u64,
+        out: PathBuf,
+        result: Result<(), String>,
+    ) {
+        let Some(pending) = self.pending_writes.remove(&request_id) else {
+            return;
+        };
+        match pending.kind {
+            WriteKind::Extract => match result {
+                Ok(()) => {
+                    self.notice = Some(format!("Страницы сохранены: {}", out.display()));
+                    // Extract normally writes a new file; if the user chose a
+                    // path that is also a session source, keep the session
+                    // consistent by reloading it from the new contents.
+                    self.reload_tabs_referencing(&out);
+                }
+                Err(message) => {
+                    self.show_error(format!(
+                        "Не удалось сохранить PDF {}:\n{message}",
+                        out.display()
+                    ));
+                }
+            },
+            WriteKind::Save { path } => match result {
+                Err(message) => {
+                    let was_closing = self.close_after_save.remove(&pending.tab_id);
+                    if was_closing && self.close_window_after_saves {
+                        self.close_window_after_saves = false;
+                        self.close_after_save.clear();
+                    }
+                    self.show_error(format!(
+                        "Не удалось сохранить PDF {}:\n{message}",
+                        path.display()
+                    ));
+                }
+                Ok(()) => {
+                    let closing = self.close_after_save.remove(&pending.tab_id);
+                    if let Some(index) = self.find_tab_index(pending.tab_id) {
+                        let tab = &mut self.tabs[index];
+                        tab.session.mark_clean();
+                        tab.path = Some(path.clone());
+                        tab.title = file_title(&path);
+                    }
+                    self.notice = Some(format!("Сохранено: {}", path.display()));
+                    if closing {
+                        if self.close_window_after_saves {
+                            if self.close_after_save.is_empty() {
+                                self.close_window_after_saves = false;
+                                self.close_all_tabs();
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                        } else {
+                            self.close_tab_by_id(pending.tab_id);
+                        }
+                    } else {
+                        // Overwriting a file that this (or another) tab uses
+                        // as a source invalidates old page references, so
+                        // rebuild those tabs from the freshly written PDF.
+                        self.reload_tabs_referencing(&path);
+                    }
+                }
+            },
+        }
+    }
+
+    fn request_close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() || self.close_prompt.is_some() {
+            return;
+        }
+        let tab = &self.tabs[index];
+        if tab.loading_probe.is_none() && tab.session.dirty() {
+            self.close_prompt = Some(ClosePrompt {
+                target: CloseTarget::Tab(tab.id),
+            });
+        } else {
+            self.close_tab(index);
+        }
+    }
+
+    fn handle_window_close_request(&mut self, ctx: &Context, close_requested: bool) {
+        if !close_requested {
+            return;
+        }
+        if self.dirty_tab_ids().is_empty() {
+            // Nothing unsaved: let the window close.
+            return;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        let already_window = matches!(
+            &self.close_prompt,
+            Some(ClosePrompt {
+                target: CloseTarget::Window
+            })
+        );
+        if !already_window {
+            self.close_prompt = Some(ClosePrompt {
+                target: CloseTarget::Window,
+            });
+        }
+    }
+
+    fn confirm_close_prompt_save(&mut self) {
+        let Some(prompt) = self.close_prompt.clone() else {
+            return;
+        };
+        match prompt.target {
+            CloseTarget::Tab(tab_id) => {
+                let Some(index) = self.find_tab_index(tab_id) else {
+                    self.close_prompt = None;
+                    return;
+                };
+                self.close_prompt = None;
+                if self.saving_in_flight(tab_id) {
+                    // An explicit Ctrl+S is already running for this tab:
+                    // close it as soon as that save succeeds.
+                    self.close_after_save.insert(tab_id);
+                    return;
+                }
+                let existing_pdf_path = self.tabs[index]
+                    .path
+                    .clone()
+                    .filter(|path| is_pdf_path(path));
+                let path = match existing_pdf_path {
+                    Some(path) => path,
+                    None => {
+                        let default_name = default_save_name(&self.tabs[index]);
+                        match ask_save_path("Сохранить PDF", &default_name) {
+                            Some(path) => path,
+                            None => {
+                                // Cancelling Save As aborts the close.
+                                return;
+                            }
+                        }
+                    }
+                };
+                if self.start_save_to(tab_id, path) {
+                    self.close_after_save.insert(tab_id);
+                }
+            }
+            CloseTarget::Window => {
+                let dirty_ids = self.dirty_tab_ids();
+                if dirty_ids.is_empty() {
+                    self.close_prompt = None;
+                    return;
+                }
+                let mut targets: Vec<(u64, PathBuf)> = Vec::new();
+                let mut waiting_existing: Vec<u64> = Vec::new();
+                for tab_id in &dirty_ids {
+                    if self.saving_in_flight(*tab_id) {
+                        waiting_existing.push(*tab_id);
+                        continue;
+                    }
+                    let Some(index) = self.find_tab_index(*tab_id) else {
+                        continue;
+                    };
+                    let tab = &self.tabs[index];
+                    if tab.loading_probe.is_some() || !tab.session.dirty() {
+                        continue;
+                    }
+                    let existing_pdf_path = tab.path.clone().filter(|path| is_pdf_path(path));
+                    let path = match existing_pdf_path {
+                        Some(path) => path,
+                        None => {
+                            let default_name = default_save_name(tab);
+                            match ask_save_path("Сохранить PDF", &default_name) {
+                                Some(path) => path,
+                                None => {
+                                    // Cancelling any Save As aborts the whole close.
+                                    self.close_prompt = None;
+                                    return;
+                                }
+                            }
+                        }
+                    };
+                    targets.push((*tab_id, path));
+                }
+                let mut writes: Vec<(u64, PathBuf, SavePlan)> = Vec::new();
+                for (tab_id, path) in targets {
+                    let Some(index) = self.find_tab_index(tab_id) else {
+                        continue;
+                    };
+                    match save_plan(&self.tabs[index].session, None) {
+                        Ok(plan) => writes.push((tab_id, path, plan)),
+                        Err(err) => {
+                            self.close_prompt = None;
+                            self.show_error(format!(
+                                "Не удалось сохранить PDF {}:\n{}",
+                                path.display(),
+                                err.message
+                            ));
+                            return;
+                        }
+                    }
+                }
+                self.close_prompt = None;
+                self.close_window_after_saves = true;
+                for tab_id in waiting_existing {
+                    self.close_after_save.insert(tab_id);
+                }
+                for (tab_id, path, plan) in writes {
+                    self.send_write(tab_id, WriteKind::Save { path: path.clone() }, plan, path);
+                    self.close_after_save.insert(tab_id);
+                }
+                if self.close_after_save.is_empty() {
+                    self.close_window_after_saves = false;
+                }
+            }
+        }
+    }
+
+    fn confirm_close_prompt_discard(&mut self, ctx: &Context) {
+        let Some(prompt) = self.close_prompt.take() else {
+            return;
+        };
+        match prompt.target {
+            CloseTarget::Tab(tab_id) => {
+                self.close_tab_by_id(tab_id);
+            }
+            CloseTarget::Window => {
+                self.close_window_after_saves = false;
+                self.close_after_save.clear();
+                self.close_all_tabs();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn confirm_close_prompt_cancel(&mut self) {
+        self.close_prompt = None;
     }
 
     fn handle_events(&mut self, ctx: &Context) {
@@ -318,10 +1326,17 @@ impl Page2BitApp {
                     page,
                     result,
                 } => self.on_page_rendered(ctx, request_id, generation, page, result),
-                WorkerEvent::ThumbnailRendered { .. }
-                | WorkerEvent::TextExtracted { .. }
-                | WorkerEvent::RegionRendered { .. }
-                | WorkerEvent::PdfWritten { .. } => {}
+                WorkerEvent::ThumbnailRendered {
+                    request_id,
+                    page: _,
+                    result,
+                } => self.on_thumbnail_rendered(ctx, request_id, result),
+                WorkerEvent::PdfWritten {
+                    request_id,
+                    out,
+                    result,
+                } => self.on_pdf_written(ctx, request_id, out, result),
+                WorkerEvent::TextExtracted { .. } | WorkerEvent::RegionRendered { .. } => {}
             }
         }
     }
@@ -332,6 +1347,14 @@ impl Page2BitApp {
         path: PathBuf,
         result: Result<SourceInfo, String>,
     ) {
+        if let Some(reload) = self.pending_reloads.remove(&request_id) {
+            self.on_reload_probed(reload, path, result);
+            return;
+        }
+        if let Some(pending) = self.pending_inserts.remove(&request_id) {
+            self.on_insert_probed(request_id, pending, path, result);
+            return;
+        }
         let Some(tab_id) = self.pending_probes.remove(&request_id) else {
             return;
         };
@@ -453,22 +1476,88 @@ impl Page2BitApp {
         }
     }
 
-    fn handle_dropped_files(&mut self, ctx: &Context) {
-        let paths: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
+    fn on_thumbnail_rendered(
+        &mut self,
+        ctx: &Context,
+        request_id: u64,
+        result: Result<RenderedPage, String>,
+    ) {
+        let Some(tab_id) = self.pending_thumbnails.remove(&request_id) else {
+            return;
+        };
+        let Some(index) = self.find_tab_index(tab_id) else {
+            return;
+        };
+        let mut error_message: Option<String> = None;
+        {
+            let Some(tab) = self.tabs.get_mut(index) else {
+                return;
+            };
+            let Some(key) = tab.thumb_pending.remove(&request_id) else {
+                return;
+            };
+            let CacheKey::Thumbnail { page_id, rotation } = key else {
+                return;
+            };
+            // Stale results (deleted page, changed page rotation, replaced
+            // session) are dropped.
+            let Some(page_ref) = tab
+                .session
+                .pages()
                 .iter()
-                .map(|file| file.path().to_path_buf())
-                .filter(|path| !path.as_os_str().is_empty())
-                .collect()
-        });
-        for path in paths {
-            self.open_path(path);
+                .find(|page| page.id == page_id)
+                .copied()
+            else {
+                return;
+            };
+            if page_ref.rotation.rem_euclid(360) != rotation.rem_euclid(360) {
+                return;
+            }
+            match result {
+                Ok(rendered) => match rgba_to_color_image(&rendered) {
+                    Some(image) => {
+                        let max_side = ctx.input(|i| i.max_texture_side);
+                        if rendered.width > max_side || rendered.height > max_side {
+                            tab.thumb_failed.insert(key);
+                        } else {
+                            let bytes = rendered.rgba.len();
+                            let name = format!("thumb-{}-{}-{}", tab.id, request_id, page_id.0);
+                            let texture =
+                                ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
+                            tab.thumbnails.insert(key.clone(), texture, bytes);
+                            if tab.thumbnails.get(&key).is_some() {
+                                tab.thumb_failed.remove(&key);
+                            } else {
+                                tab.thumb_failed.insert(key);
+                            }
+                        }
+                    }
+                    None => {
+                        tab.thumb_failed.insert(key);
+                        error_message = Some(
+                            "Не удалось отрисовать миниатюру страницы: некорректный размер изображения"
+                                .to_string(),
+                        );
+                    }
+                },
+                Err(message) => {
+                    tab.thumb_failed.insert(key);
+                    error_message = Some(format!(
+                        "Не удалось отрисовать миниатюру страницы:\n{message}"
+                    ));
+                }
+            }
+        }
+        if let Some(message) = error_message {
+            self.show_error(message);
         }
     }
 
     fn handle_hotkeys(&mut self, ctx: &Context) {
-        if self.error_dialog.is_some() || ctx.egui_wants_keyboard_input() {
+        if self.error_dialog.is_some()
+            || self.close_prompt.is_some()
+            || ctx.egui_wants_keyboard_input()
+        {
             return;
         }
         let keys = ctx.input(|i| {
@@ -485,13 +1574,21 @@ impl Page2BitApp {
                 fit_page: command && i.key_pressed(Key::Num0),
                 prev_page: plain && i.key_pressed(Key::PageUp),
                 next_page: plain && i.key_pressed(Key::PageDown),
+                save: command && i.key_pressed(Key::S) && !i.modifiers.shift,
+                save_as: command && i.key_pressed(Key::S) && i.modifiers.shift,
+                undo: command && i.key_pressed(Key::Z) && !i.modifiers.shift,
+                redo: command
+                    && (i.key_pressed(Key::Y) || (i.key_pressed(Key::Z) && i.modifiers.shift)),
+                select_all: command && i.key_pressed(Key::A) && !i.modifiers.alt,
+                delete_selected: plain && i.key_pressed(Key::Delete),
+                clear_selection: plain && i.key_pressed(Key::Escape),
             }
         });
         if keys.open {
             self.open_dialog();
         }
         if keys.close && !self.tabs.is_empty() {
-            self.close_tab(self.active);
+            self.request_close_tab(self.active);
         }
         if !self.tabs.is_empty() && (keys.next_tab || keys.prev_tab) {
             let len = self.tabs.len();
@@ -522,15 +1619,46 @@ impl Page2BitApp {
         if keys.next_page {
             self.step_page(1);
         }
+        if keys.save {
+            self.save_active(false);
+        }
+        if keys.save_as {
+            self.save_active(true);
+        }
+        if keys.undo {
+            self.history_step(false);
+        }
+        if keys.redo {
+            self.history_step(true);
+        }
+        if keys.select_all {
+            self.select_all_active();
+        }
+        if keys.delete_selected {
+            self.delete_selected();
+        }
+        if keys.clear_selection && !egui::DragAndDrop::has_any_payload(ctx) {
+            self.clear_selection_active();
+        }
     }
 
     fn toolbar_info(&self) -> Option<ToolbarInfo> {
         let tab = self.tabs.get(self.active)?;
+        let count = tab.session.page_count();
+        let selected_count = tab
+            .selection
+            .selected()
+            .iter()
+            .filter(|&&index| index < count)
+            .count();
         Some(ToolbarInfo {
             zoom: tab.view.zoom,
             fit: tab.view.fit,
             current_page: tab.view.current_page,
-            page_count: tab.session.page_count(),
+            page_count: count,
+            loaded: tab.loading_probe.is_none(),
+            has_selection: selected_count > 0,
+            saving: self.saving_in_flight(tab.id),
         })
     }
 
@@ -549,7 +1677,12 @@ impl Page2BitApp {
 
     fn busy(&self) -> bool {
         !self.pending_probes.is_empty()
+            || !self.pending_reloads.is_empty()
             || !self.pending_renders.is_empty()
+            || !self.pending_thumbnails.is_empty()
+            || !self.pending_writes.is_empty()
+            || !self.pending_inserts.is_empty()
+            || !self.insert_batches.is_empty()
             || self
                 .tabs
                 .iter()
@@ -560,7 +1693,7 @@ impl Page2BitApp {
         let Some(message) = self.error_dialog.clone() else {
             return;
         };
-        let modal = Modal::new(egui::Id::unique("page2bit-error-modal")).show(ctx, |ui| {
+        let modal = Modal::new(Id::unique("page2bit-error-modal")).show(ctx, |ui| {
             ui.set_max_width(560.0);
             ui.heading("Ошибка");
             ui.add_space(6.0);
@@ -581,6 +1714,77 @@ impl Page2BitApp {
             self.last_error = None;
         }
     }
+
+    fn show_close_prompt(&mut self, ctx: &Context) {
+        if self.error_dialog.is_some() {
+            return;
+        }
+        let Some(prompt) = self.close_prompt.clone() else {
+            return;
+        };
+        let (heading, body) = match &prompt.target {
+            CloseTarget::Tab(tab_id) => {
+                let title = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == *tab_id)
+                    .map(|tab| tab.title.clone())
+                    .unwrap_or_default();
+                (
+                    "Закрыть вкладку?".to_string(),
+                    format!(
+                        "Вкладка «{title}» содержит несохранённые изменения.\nСохранить изменения перед закрытием?"
+                    ),
+                )
+            }
+            CloseTarget::Window => {
+                let names: Vec<String> = self
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.loading_probe.is_none() && tab.session.dirty())
+                    .map(|tab| format!("• {}", tab.title))
+                    .collect();
+                (
+                    "Закрыть окно?".to_string(),
+                    format!(
+                        "Есть несохранённые изменения:\n{}\nСохранить изменения перед закрытием?",
+                        names.join("\n")
+                    ),
+                )
+            }
+        };
+        let mut save = false;
+        let mut discard = false;
+        let mut cancel = false;
+        let modal = Modal::new(Id::unique("page2bit-close-prompt")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            ui.heading(heading);
+            ui.add_space(6.0);
+            ui.add(Label::new(body).wrap());
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Отмена").clicked() {
+                    cancel = true;
+                }
+                if ui.button("Не сохранять").clicked() {
+                    discard = true;
+                }
+                if ui.button("Сохранить").clicked() {
+                    save = true;
+                }
+            });
+        });
+        if modal.should_close() && !save && !discard && !cancel {
+            cancel = true;
+        }
+        if save {
+            self.confirm_close_prompt_save();
+        } else if discard {
+            self.confirm_close_prompt_discard(ctx);
+        } else if cancel {
+            self.confirm_close_prompt_cancel();
+        }
+    }
 }
 
 impl eframe::App for Page2BitApp {
@@ -592,9 +1796,19 @@ impl eframe::App for Page2BitApp {
 impl Page2BitApp {
     fn update_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        self.handle_window_close_request(&ctx, close_requested);
         self.handle_events(&ctx);
-        self.handle_dropped_files(&ctx);
         self.handle_hotkeys(&ctx);
+
+        let dropped_files: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect()
+        });
 
         let mut actions: Vec<Action> = Vec::new();
 
@@ -614,12 +1828,61 @@ impl Page2BitApp {
             self.apply_action(action, &ctx);
         }
 
+        // Left thumbnail sidebar for the active tab.
+        let mut dropped_consumed = false;
+        let sidebar_actions = {
+            let active = self.active;
+            let tabs = &mut self.tabs;
+            let worker = &self.worker;
+            let pending_thumbnails = &mut self.pending_thumbnails;
+            let next_request_id = &mut self.next_request_id;
+            if let Some(tab) = tabs.get_mut(active) {
+                let mut env = SidebarEnv {
+                    worker,
+                    pending_thumbnails,
+                    next_request_id,
+                };
+                let mut out_actions = Vec::new();
+                egui::Panel::left("page2bit-thumbnails")
+                    .resizable(true)
+                    .default_size(200.0)
+                    .min_size(150.0)
+                    .max_size(420.0)
+                    .show(ui, |ui| {
+                        dropped_consumed = render_thumbnail_sidebar(
+                            ui,
+                            tab,
+                            &mut env,
+                            &dropped_files,
+                            &mut out_actions,
+                        );
+                    });
+                out_actions
+            } else {
+                Vec::new()
+            }
+        };
+        for action in sidebar_actions {
+            self.apply_action(action, &ctx);
+        }
+
+        if dropped_consumed {
+            if let Some(tab_id) = self.tabs.get(self.active).map(|tab| tab.id) {
+                self.queue_insert_files(tab_id, FileInsertMode::Append, dropped_files);
+            }
+        } else {
+            for path in dropped_files {
+                self.open_path(path);
+            }
+        }
+
         let active = self.active;
         let tabs = &mut self.tabs;
         let worker = &self.worker;
         let pending_renders = &mut self.pending_renders;
         let next_request_id = &mut self.next_request_id;
         let last_error = self.last_error.clone();
+        let notice = self.notice.clone();
 
         egui::CentralPanel::default()
             .frame(Frame::NONE)
@@ -638,6 +1901,7 @@ impl Page2BitApp {
                 );
                 let mut status = StatusInfo {
                     zoom: 1.0,
+                    notice,
                     last_error,
                     ..StatusInfo::default()
                 };
@@ -685,6 +1949,7 @@ impl Page2BitApp {
             });
 
         self.show_error_dialog(&ctx);
+        self.show_close_prompt(&ctx);
 
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -693,7 +1958,7 @@ impl Page2BitApp {
 }
 
 fn render_toolbar(ui: &mut Ui, info: Option<&ToolbarInfo>, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui
             .button("Открыть")
             .on_hover_text("Открыть PDF или изображения (Ctrl+O)")
@@ -701,11 +1966,51 @@ fn render_toolbar(ui: &mut Ui, info: Option<&ToolbarInfo>, actions: &mut Vec<Act
         {
             actions.push(Action::OpenDialog);
         }
-        let save = ui.add_enabled(false, Button::new("Сохранить"));
-        save.on_disabled_hover_text("Сохранение станет доступно после организации страниц");
+        let loaded = info.map(|i| i.loaded).unwrap_or(false);
+        let has_doc = info.map(|i| i.loaded && i.page_count > 0).unwrap_or(false);
+        let has_selection = info.map(|i| i.has_selection).unwrap_or(false);
+        let saving = info.map(|i| i.saving).unwrap_or(false);
+
+        let save = ui
+            .add_enabled(has_doc && !saving, Button::new("Сохранить"))
+            .on_hover_text("Сохранить PDF (Ctrl+S)");
+        let save = if saving {
+            save.on_disabled_hover_text("Сохранение…")
+        } else {
+            save.on_disabled_hover_text("Нет страниц для сохранения")
+        };
+        if save.clicked() {
+            actions.push(Action::Save);
+        }
+        let save_as = ui
+            .add_enabled(has_doc && !saving, Button::new("Сохранить как…"))
+            .on_hover_text("Сохранить PDF в новый файл (Ctrl+Shift+S)");
+        let save_as = if saving {
+            save_as.on_disabled_hover_text("Сохранение…")
+        } else {
+            save_as.on_disabled_hover_text("Нет страниц для сохранения")
+        };
+        if save_as.clicked() {
+            actions.push(Action::SaveAs);
+        }
         ui.separator();
 
-        let has_doc = info.map(|i| i.page_count > 0).unwrap_or(false);
+        if ui
+            .add_enabled(loaded, Button::new("Отменить"))
+            .on_hover_text("Отменить действие (Ctrl+Z)")
+            .clicked()
+        {
+            actions.push(Action::Undo);
+        }
+        if ui
+            .add_enabled(loaded, Button::new("Повторить"))
+            .on_hover_text("Повторить действие (Ctrl+Y)")
+            .clicked()
+        {
+            actions.push(Action::Redo);
+        }
+        ui.separator();
+
         if ui
             .add_enabled(has_doc, Button::new("-"))
             .on_hover_text("Уменьшить масштаб (-)")
@@ -774,6 +2079,68 @@ fn render_toolbar(ui: &mut Ui, info: Option<&ToolbarInfo>, actions: &mut Vec<Act
             .clicked()
         {
             actions.push(Action::Rotate(90));
+        }
+        ui.separator();
+
+        if ui
+            .add_enabled(has_selection, Button::new("Удалить"))
+            .on_hover_text("Удалить выбранные страницы (Delete)")
+            .on_disabled_hover_text("Выделите страницы в списке слева")
+            .clicked()
+        {
+            actions.push(Action::DeleteSelected);
+        }
+        if ui
+            .add_enabled(has_selection, Button::new("Повернуть страницы влево"))
+            .on_hover_text("Повернуть выбранные страницы на 90° против часовой стрелки")
+            .on_disabled_hover_text("Выделите страницы в списке слева")
+            .clicked()
+        {
+            actions.push(Action::RotatePages(-90));
+        }
+        if ui
+            .add_enabled(has_selection, Button::new("Повернуть страницы вправо"))
+            .on_hover_text("Повернуть выбранные страницы на 90° по часовой стрелке")
+            .on_disabled_hover_text("Выделите страницы в списке слева")
+            .clicked()
+        {
+            actions.push(Action::RotatePages(90));
+        }
+        if ui
+            .add_enabled(has_selection, Button::new("Дублировать"))
+            .on_hover_text("Дублировать выбранные страницы")
+            .on_disabled_hover_text("Выделите страницы в списке слева")
+            .clicked()
+        {
+            actions.push(Action::DuplicateSelected);
+        }
+        if ui
+            .add_enabled(has_doc, Button::new("Выделить все"))
+            .on_hover_text("Выделить все страницы (Ctrl+A)")
+            .clicked()
+        {
+            actions.push(Action::SelectAll);
+        }
+        if ui
+            .add_enabled(has_doc, Button::new("Извлечь в PDF…"))
+            .on_hover_text("Сохранить выбранные страницы в отдельный PDF")
+            .clicked()
+        {
+            actions.push(Action::ExtractSelected);
+        }
+        if ui
+            .add_enabled(loaded, Button::new("Вставить файл…"))
+            .on_hover_text("Вставить PDF или изображения после выбранной страницы")
+            .clicked()
+        {
+            actions.push(Action::InsertFile);
+        }
+        if ui
+            .add_enabled(loaded, Button::new("Добавить файл…"))
+            .on_hover_text("Добавить PDF или изображения в конец документа")
+            .clicked()
+        {
+            actions.push(Action::AppendFile);
         }
         ui.separator();
 
@@ -849,6 +2216,247 @@ fn render_tab_strip(ui: &mut Ui, headers: &[TabHeader], actions: &mut Vec<Action
         });
 }
 
+fn render_thumbnail_sidebar(
+    ui: &mut Ui,
+    tab: &mut DocumentTab,
+    env: &mut SidebarEnv<'_>,
+    dropped_files: &[PathBuf],
+    actions: &mut Vec<Action>,
+) -> bool {
+    let page_count = tab.session.page_count();
+    let loaded = tab.loading_probe.is_none();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.strong("Страницы");
+        if loaded {
+            let selected = tab
+                .selection
+                .selected()
+                .iter()
+                .filter(|&&index| index < page_count)
+                .count();
+            if selected > 0 {
+                ui.label(format!("выбрано: {selected}"));
+            } else {
+                ui.label(format!("{page_count}"));
+            }
+        }
+    });
+    ui.separator();
+
+    if page_count == 0 {
+        ui.add_space(8.0);
+        if !loaded {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Загрузка…");
+            });
+        } else {
+            ui.label("Нет страниц");
+            ui.add_space(4.0);
+            ui.label("Вставьте файл через панель инструментов или перетащите его сюда.");
+        }
+    } else {
+        let cell_height = THUMBNAIL_CELL_HEIGHT;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ScrollArea::vertical()
+                .id_salt(("page2bit-thumbnails", tab.id))
+                .auto_shrink([false, false])
+                .show_rows(ui, cell_height, page_count, |ui, range| {
+                    for index in range {
+                        if index >= page_count {
+                            break;
+                        }
+                        let Some(page_ref) = tab.session.pages().get(index).copied() else {
+                            continue;
+                        };
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), cell_height),
+                            Sense::click_and_drag(),
+                        );
+                        let selected = tab.selection.selected().contains(&index);
+                        let accent = ui.visuals().selection.bg_fill;
+                        let painter = ui.painter_at(rect);
+                        if selected {
+                            painter.rect_filled(rect.shrink(2.0), 4.0, accent.gamma_multiply(0.25));
+                            painter.rect_stroke(
+                                rect.shrink(2.0),
+                                4.0,
+                                Stroke::new(1.5, accent),
+                                StrokeKind::Inside,
+                            );
+                        } else if response.hovered() {
+                            painter.rect_filled(
+                                rect.shrink(2.0),
+                                4.0,
+                                ui.visuals().widgets.hovered.bg_fill.gamma_multiply(0.35),
+                            );
+                        }
+
+                        let base = tab
+                            .session
+                            .sources()
+                            .iter()
+                            .find(|source| source.id == page_ref.source)
+                            .and_then(|source| {
+                                source.info.page_sizes_pt.get(page_ref.index).copied()
+                            })
+                            .unwrap_or([595.28, 841.89]);
+                        let max_w = (rect.width() - 20.0).max(1.0);
+                        let max_h = THUMBNAIL_IMAGE_BOX_HEIGHT - 8.0;
+                        let [thumb_w, thumb_h] =
+                            fit_thumbnail_size(base, page_ref.rotation, max_w, max_h);
+                        let image_area = Rect::from_min_size(
+                            pos2(
+                                rect.center().x - thumb_w / 2.0,
+                                rect.top() + 4.0 + (max_h - thumb_h) / 2.0,
+                            ),
+                            egui::vec2(thumb_w, thumb_h),
+                        );
+                        let key = thumbnail_cache_key(page_ref.id, page_ref.rotation);
+                        let cached_id = tab.thumbnails.get(&key).map(|texture| texture.id());
+                        if thumb_w > 0.0 && thumb_h > 0.0 {
+                            painter.rect_filled(
+                                image_area.expand(1.0),
+                                0.0,
+                                Color32::from_gray(120),
+                            );
+                            painter.rect_filled(image_area, 0.0, Color32::WHITE);
+                            if let Some(texture_id) = cached_id {
+                                painter.image(
+                                    texture_id,
+                                    image_area,
+                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                let failed = tab.thumb_failed.contains(&key);
+                                if loaded && !failed {
+                                    let already_pending =
+                                        tab.thumb_pending.values().any(|pending| pending == &key);
+                                    if !already_pending {
+                                        if let Some(worker_page) =
+                                            thumbnail_worker_page(&tab.session, index)
+                                        {
+                                            *env.next_request_id =
+                                                env.next_request_id.wrapping_add(1);
+                                            let request_id = *env.next_request_id;
+                                            tab.thumb_pending.insert(request_id, key.clone());
+                                            env.pending_thumbnails.insert(request_id, tab.id);
+                                            env.worker.send(WorkerCommand::RenderThumbnail {
+                                                page: worker_page,
+                                                height_px: THUMBNAIL_HEIGHT_PX,
+                                                request_id,
+                                            });
+                                        }
+                                    }
+                                }
+                                let placeholder = if failed { "!" } else { "…" };
+                                painter.text(
+                                    image_area.center(),
+                                    Align2::CENTER_CENTER,
+                                    placeholder,
+                                    FontId::proportional(14.0),
+                                    Color32::from_gray(120),
+                                );
+                            }
+                        }
+                        let label_color = if selected {
+                            accent
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        painter.text(
+                            pos2(
+                                rect.center().x,
+                                rect.top()
+                                    + THUMBNAIL_IMAGE_BOX_HEIGHT
+                                    + THUMBNAIL_LABEL_HEIGHT / 2.0,
+                            ),
+                            Align2::CENTER_CENTER,
+                            format!("{}", index + 1),
+                            FontId::proportional(13.0),
+                            label_color,
+                        );
+
+                        if response.clicked() {
+                            let (ctrl, shift) = ui.input(|i| {
+                                (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift)
+                            });
+                            actions.push(Action::SelectPage { index, ctrl, shift });
+                        }
+                        response.dnd_set_drag_payload(ThumbnailDrag {
+                            tab_id: tab.id,
+                            from: index,
+                        });
+                        if response.dragged() {
+                            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                        }
+                        if let Some(drag) = response.dnd_hover_payload::<ThumbnailDrag>() {
+                            if drag.tab_id == tab.id {
+                                let pointer_y = ui
+                                    .ctx()
+                                    .pointer_latest_pos()
+                                    .map(|p| p.y)
+                                    .unwrap_or(rect.center().y);
+                                let gap = if pointer_y < rect.center().y {
+                                    index
+                                } else {
+                                    index + 1
+                                };
+                                let y = if gap == index {
+                                    rect.top()
+                                } else {
+                                    rect.bottom()
+                                };
+                                let line_color = ui.visuals().selection.stroke.color;
+                                painter.line_segment(
+                                    [pos2(rect.left() + 6.0, y), pos2(rect.right() - 6.0, y)],
+                                    Stroke::new(3.0, line_color),
+                                );
+                            }
+                        }
+                        if let Some(drag) = response.dnd_release_payload::<ThumbnailDrag>() {
+                            if drag.tab_id == tab.id {
+                                let pointer_y = ui
+                                    .ctx()
+                                    .pointer_latest_pos()
+                                    .map(|p| p.y)
+                                    .unwrap_or(rect.center().y);
+                                let gap = if pointer_y < rect.center().y {
+                                    index
+                                } else {
+                                    index + 1
+                                };
+                                if let Some(to) = reorder_destination(drag.from, gap, page_count) {
+                                    actions.push(Action::MovePage {
+                                        from: drag.from,
+                                        to,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
+        });
+        ui.add_space(4.0);
+        ui.separator();
+        ui.label(
+            RichText::new("Перетащите файлы сюда, чтобы добавить их в конец документа").small(),
+        );
+    }
+
+    if !dropped_files.is_empty() && loaded {
+        let pointer = ui.ctx().pointer_latest_pos();
+        let panel_rect = ui.max_rect();
+        if pointer.is_some_and(|position| panel_rect.contains(position)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn render_empty_state(ui: &mut Ui) {
     ui.vertical_centered(|ui| {
         ui.add_space(110.0);
@@ -893,6 +2501,12 @@ fn render_status_bar(ui: &mut Ui, info: &StatusInfo) {
     if info.pending {
         ui.separator();
         ui.label("Загрузка…");
+    }
+    if let Some(notice) = &info.notice {
+        ui.separator();
+        let first_line = notice.lines().next().unwrap_or(notice);
+        let short: String = first_line.chars().take(120).collect();
+        ui.colored_label(Color32::from_rgb(60, 150, 110), short);
     }
     if let Some(error) = &info.last_error {
         ui.separator();
@@ -1075,23 +2689,140 @@ fn show_tab_canvas(ui: &mut Ui, tab: &mut DocumentTab, available: Vec2, env: &mu
     *stored_layout = layout;
 }
 
+fn moved_index(from: usize, to: usize, index: usize) -> usize {
+    if index == from {
+        to
+    } else if from < to && index > from && index <= to {
+        index - 1
+    } else if from > to && index >= to && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn ask_save_path(title: &str, default_name: &str) -> Option<PathBuf> {
+    let mut path = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("PDF", &PDF_EXTENSIONS)
+        .set_file_name(default_name)
+        .save_file()?;
+    ensure_pdf_extension(&mut path);
+    Some(path)
+}
+
+fn ensure_pdf_extension(path: &mut PathBuf) {
+    if path.extension().is_none() {
+        path.set_extension("pdf");
+    }
+}
+
+fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+}
+
+fn default_save_name(tab: &DocumentTab) -> String {
+    if let Some(path) = &tab.path {
+        let stem = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| "document".to_string());
+        format!("{stem}.pdf")
+    } else {
+        let title = if tab.title.is_empty() {
+            "Без имени"
+        } else {
+            tab.title.as_str()
+        };
+        format!("{title}.pdf")
+    }
+}
+
+fn default_extract_name(tab: &DocumentTab) -> String {
+    let base = tab
+        .path
+        .as_ref()
+        .and_then(|path| path.file_stem())
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| "Страницы".to_string());
+    format!("{base}-страницы.pdf")
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use egui::{Context, Pos2, RawInput, Rect, Vec2};
+    use egui::{
+        Context, Pos2, RawInput, Rect, Vec2, ViewportEvent, ViewportId, ViewportInfo,
+        ViewportOutput,
+    };
 
     use super::*;
 
-    fn frame(app: &mut Page2BitApp, ctx: &Context) {
-        let input = RawInput {
+    /// PDFium is process-wide; app tests that touch it must not run two workers
+    /// concurrently.
+    static APP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn frame_output(
+        app: &mut Page2BitApp,
+        ctx: &Context,
+        viewports: egui::ViewportIdMap<ViewportInfo>,
+    ) -> egui::FullOutput {
+        let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
             max_texture_side: Some(8192),
             ..Default::default()
         };
+        if !viewports.is_empty() {
+            input.viewports = viewports;
+        }
         let mut output = ctx.run_ui(input, |ui| app.update_ui(ui));
         // Headless frames have no renderer to consume texture uploads.
         output.textures_delta.clear();
+        output
+    }
+
+    fn frame(app: &mut Page2BitApp, ctx: &Context) {
+        let _ = frame_output(app, ctx, Default::default());
+    }
+
+    fn key_frame(
+        app: &mut Page2BitApp,
+        ctx: &Context,
+        key: Key,
+        modifiers: egui::Modifiers,
+    ) -> egui::FullOutput {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+            max_texture_side: Some(8192),
+            ..Default::default()
+        };
+        input.events.push(egui::Event::ModifiersChanged(modifiers));
+        input.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        let mut output = ctx.run_ui(input, |ui| app.update_ui(ui));
+        output.textures_delta.clear();
+        output
     }
 
     fn pump_until(
@@ -1113,13 +2844,40 @@ mod tests {
         }
     }
 
+    fn png(path: &Path, width: u32, height: u32, color: [u8; 4]) {
+        image::RgbaImage::from_pixel(width, height, image::Rgba(color))
+            .save(path)
+            .unwrap();
+    }
+
+    fn viewport_commands(output: &egui::FullOutput) -> Vec<ViewportCommand> {
+        output
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|viewport: &ViewportOutput| viewport.commands.clone())
+            .unwrap_or_default()
+    }
+
+    fn close_event_viewports() -> egui::ViewportIdMap<ViewportInfo> {
+        let mut viewports = egui::ViewportIdMap::default();
+        viewports.insert(
+            ViewportId::ROOT,
+            ViewportInfo {
+                events: vec![ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        viewports
+    }
+
     #[test]
     fn opens_image_renders_visible_page_and_recovers_from_corrupt_file() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let png_path = temp.path().join("page.png");
-        image::RgbaImage::from_pixel(64, 48, image::Rgba([30, 90, 200, 255]))
-            .save(&png_path)
-            .unwrap();
+        png(&png_path, 64, 48, [30, 90, 200, 255]);
         let corrupt_path = temp.path().join("corrupt.pdf");
         std::fs::write(&corrupt_path, b"this is not a pdf").unwrap();
 
@@ -1175,5 +2933,820 @@ mod tests {
         app.close_tab(0);
         assert!(app.tabs.is_empty());
         frame(&mut app, &ctx);
+    }
+
+    #[test]
+    fn thumbnails_selection_page_ops_undo_redo_and_move() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let a_png = temp.path().join("a.png");
+        let b_png = temp.path().join("b.png");
+        png(&a_png, 64, 48, [200, 40, 40, 255]);
+        png(&b_png, 80, 60, [40, 200, 80, 255]);
+
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![a_png.clone()]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs.first().is_some_and(|tab| {
+                    tab.session.page_count() == 1
+                        && !tab.textures.is_empty()
+                        && !tab.thumbnails.is_empty()
+                        && tab.thumb_pending.is_empty()
+                })
+            }),
+            "initial tab/thumbnail did not render: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none());
+        let tab_id = app.tabs[0].id;
+        let first_id = app.tabs[0].session.pages()[0].id;
+        assert!(!app.tabs[0].session.dirty());
+
+        // Operations without a selection are no-ops (Extract shows a hint).
+        app.delete_selected();
+        app.rotate_selected_pages(90);
+        app.duplicate_selected();
+        assert_eq!(app.tabs[0].session.page_count(), 1);
+        assert!(!app.tabs[0].session.dirty());
+        app.extract_selected();
+        assert!(app
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Выделите страницы")));
+        app.notice = None;
+
+        // Append b.png via queue (no dialog) -> page 2 inserted and selected.
+        app.queue_insert_files(tab_id, FileInsertMode::Append, vec![b_png.clone()]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs[0].session.page_count() == 2
+                    && app.tabs[0].thumb_pending.is_empty()
+                    && app.tabs[0].thumbnails.len() >= 2
+                    && app.pending_inserts.is_empty()
+                    && app.insert_batches.is_empty()
+            }),
+            "append did not finish: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none());
+        {
+            let tab = &mut app.tabs[0];
+            assert!(tab.session.dirty());
+            assert_eq!(
+                tab.selection.selected().iter().copied().collect::<Vec<_>>(),
+                vec![1]
+            );
+            assert_eq!(tab.path, Some(a_png.clone()));
+            let second_id = tab.session.pages()[1].id;
+            assert_ne!(first_id, second_id);
+            assert!(tab
+                .thumbnails
+                .get(&thumbnail_cache_key(first_id, 0))
+                .is_some());
+            assert!(tab
+                .thumbnails
+                .get(&thumbnail_cache_key(second_id, 0))
+                .is_some());
+        }
+        let second_id = app.tabs[0].session.pages()[1].id;
+
+        // Select page 0 and delete it: page removed from caches, selection cleared.
+        app.tabs[0].selection.click(0, false, false);
+        app.delete_selected();
+        assert_eq!(app.tabs[0].session.page_count(), 1);
+        assert_eq!(app.tabs[0].session.pages()[0].id, second_id);
+        assert!(app.tabs[0].selection.selected().is_empty());
+        assert!(app.tabs[0]
+            .thumbnails
+            .get(&thumbnail_cache_key(first_id, 0))
+            .is_none());
+        assert!(app.tabs[0]
+            .thumbnails
+            .get(&thumbnail_cache_key(second_id, 0))
+            .is_some());
+        assert!(app.tabs[0].session.dirty());
+
+        // Undo restores the page and clears selection; redo removes it again.
+        app.history_step(false);
+        assert_eq!(app.tabs[0].session.page_count(), 2);
+        assert_eq!(app.tabs[0].session.pages()[0].id, first_id);
+        assert!(app.tabs[0].selection.selected().is_empty());
+        assert!(app.tabs[0].session.dirty());
+        app.history_step(true);
+        assert_eq!(app.tabs[0].session.page_count(), 1);
+        assert!(app.tabs[0].selection.selected().is_empty());
+        app.history_step(false);
+        assert_eq!(app.tabs[0].session.page_count(), 2);
+
+        // Rotate both pages: rotations change, old-rotation thumbnails are
+        // dropped and new-rotation thumbnails are rendered lazily.
+        app.tabs[0].selection.click(0, false, false);
+        app.tabs[0].selection.click(1, false, true);
+        app.rotate_selected_pages(90);
+        assert_eq!(app.tabs[0].session.pages()[0].rotation, 90);
+        assert_eq!(app.tabs[0].session.pages()[1].rotation, 90);
+        assert!(app.tabs[0]
+            .thumbnails
+            .get(&thumbnail_cache_key(first_id, 0))
+            .is_none());
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                let tab = &app.tabs[0];
+                tab.thumb_pending.is_empty() && tab.thumbnails.len() >= 2
+            }),
+            "rotated thumbnails did not render: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none());
+        assert!(app.tabs[0]
+            .thumbnails
+            .get(&thumbnail_cache_key(first_id, 90))
+            .is_some());
+        assert!(app.tabs[0]
+            .thumbnails
+            .get(&thumbnail_cache_key(second_id, 90))
+            .is_some());
+
+        // Undo rotation: back to 0, fresh 0-degree thumbnails are requested.
+        app.history_step(false);
+        assert_eq!(app.tabs[0].session.pages()[0].rotation, 0);
+        assert!(app.tabs[0].selection.selected().is_empty());
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                let tab = &app.tabs[0];
+                tab.thumb_pending.is_empty() && tab.thumbnails.len() >= 2
+            }),
+            "undo-rotation thumbnails did not render: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.tabs[0]
+            .thumbnails
+            .get(&thumbnail_cache_key(first_id, 0))
+            .is_some());
+        assert!(app.tabs[0]
+            .thumbnails
+            .get(&thumbnail_cache_key(second_id, 0))
+            .is_some());
+
+        // Duplicate page 0: copy is inserted after it and selected.
+        app.tabs[0].selection.click(0, false, false);
+        app.duplicate_selected();
+        assert_eq!(app.tabs[0].session.page_count(), 3);
+        let ids: Vec<PageId> = app.tabs[0].session.pages().iter().map(|p| p.id).collect();
+        assert_eq!(ids[0], first_id);
+        assert_ne!(ids[1], first_id);
+        assert_eq!(ids[2], second_id);
+        assert_eq!(
+            app.tabs[0]
+                .selection
+                .selected()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        app.history_step(false);
+        assert_eq!(app.tabs[0].session.page_count(), 2);
+
+        // Drag reorder: move page 0 to 1; selection {0} follows to {1}.
+        app.tabs[0].selection.click(0, false, false);
+        app.move_selected_page(0, 1);
+        assert_eq!(app.tabs[0].session.pages()[0].id, second_id);
+        assert_eq!(app.tabs[0].session.pages()[1].id, first_id);
+        assert_eq!(
+            app.tabs[0]
+                .selection
+                .selected()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(app.error_dialog.is_none());
+    }
+
+    #[test]
+    fn save_as_extract_failure_and_save_over_source_reload() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !page2bit_core::pdfium::pdfium_available() {
+            eprintln!("skipping app save test: PDFium library not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let a_png = temp.path().join("a.png");
+        let b_png = temp.path().join("b.png");
+        png(&a_png, 64, 48, [200, 40, 40, 255]);
+        png(&b_png, 80, 60, [40, 200, 80, 255]);
+
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![a_png.clone()]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.session.page_count() == 1 && !tab.textures.is_empty())
+            }),
+            "initial tab did not render: error={:?}",
+            app.error_dialog
+        );
+        let tab_id = app.tabs[0].id;
+        app.queue_insert_files(tab_id, FileInsertMode::Append, vec![b_png.clone()]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs[0].session.page_count() == 2
+                    && app.pending_inserts.is_empty()
+                    && app.insert_batches.is_empty()
+            }),
+            "append did not finish: error={:?}",
+            app.error_dialog
+        );
+        // Rotate page 0 so the saved PDF differs from the plain image order.
+        app.tabs[0].selection.click(0, false, false);
+        app.rotate_selected_pages(90);
+        assert!(app.tabs[0].session.dirty());
+
+        // Save As to a new path: dirty cleared, path/title updated, no reload.
+        let out = temp.path().join("saved.pdf");
+        assert!(app.start_save_to(tab_id, out.clone()));
+        assert!(app.saving_in_flight(tab_id));
+        // A second save while one is in flight is ignored.
+        let other = temp.path().join("other.pdf");
+        assert!(!app.start_save_to(tab_id, other.clone()));
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.pending_writes.is_empty()
+                    && app.pending_reloads.is_empty()
+                    && !app.tabs[0].session.dirty()
+                    && app.tabs[0].loading_probe.is_none()
+            }),
+            "save did not finish: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none(), "error: {:?}", app.error_dialog);
+        assert!(out.is_file());
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.starts_with(b"%PDF"));
+        assert!(!other.exists());
+        {
+            let tab = &app.tabs[0];
+            assert_eq!(tab.path, Some(out.clone()));
+            assert_eq!(tab.title, "saved.pdf");
+            assert!(!tab.session.dirty());
+            assert_eq!(tab.session.page_count(), 2);
+            assert_eq!(tab.session.pages()[0].rotation, 90);
+            assert_eq!(tab.session.pages()[1].rotation, 0);
+        }
+        assert!(app
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Сохранено")));
+
+        // A failed save (missing directory) shows an error modal and keeps dirty.
+        app.tabs[0].selection.click(1, false, false);
+        app.rotate_selected_pages(90);
+        assert!(app.tabs[0].session.dirty());
+        let missing = temp.path().join("missing-dir").join("fail.pdf");
+        assert!(app.start_save_to(tab_id, missing.clone()));
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.pending_writes.is_empty() && app.error_dialog.is_some()
+            }),
+            "failed save did not produce an error dialog"
+        );
+        assert!(app
+            .error_dialog
+            .as_deref()
+            .is_some_and(|message| message.contains("Не удалось сохранить PDF")));
+        assert!(app.tabs[0].session.dirty());
+        assert_eq!(app.tabs[0].path, Some(out.clone()));
+        assert!(!missing.exists());
+        app.error_dialog = None;
+        app.last_error = None;
+
+        // Extract selected pages: does not modify the session or dirty state.
+        app.tabs[0].selection.click(0, false, false);
+        let extract_plan = save_plan(
+            &app.tabs[0]
+                .session
+                .extract(&[0])
+                .expect("extract page subset"),
+            None,
+        )
+        .unwrap();
+        let extract_out = temp.path().join("extract.pdf");
+        let request_id = app.send_write(
+            tab_id,
+            WriteKind::Extract,
+            extract_plan,
+            extract_out.clone(),
+        );
+        assert!(request_id > 0);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.pending_writes.is_empty()
+                    && app
+                        .notice
+                        .as_deref()
+                        .is_some_and(|n| n.contains("Страницы сохранены"))
+            }),
+            "extract did not finish: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none());
+        assert!(extract_out.is_file());
+        assert!(app.tabs[0].session.dirty());
+        assert_eq!(app.tabs[0].session.page_count(), 2);
+
+        // Open the saved PDF in a new tab and verify its page count/rotation.
+        app.open_path(out.clone());
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.tabs
+                    .get(1)
+                    .is_some_and(|tab| tab.loading_probe.is_none() && tab.session.page_count() == 2)
+            }),
+            "saved PDF did not reopen: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none());
+        {
+            let reopened = &app.tabs[1];
+            assert_eq!(reopened.path, Some(out.clone()));
+            assert_eq!(reopened.title, "saved.pdf");
+            assert!(!reopened.session.dirty());
+            assert_eq!(reopened.session.pages()[0].rotation, 90);
+            assert_eq!(reopened.session.pages()[1].rotation, 0);
+        }
+
+        // Save over the opened source (`saved.pdf`) from the reopened tab:
+        // worker handle is released, the tab reloads from the written file,
+        // stays clean and keeps the page count/order.
+        let reopened_id = app.tabs[1].id;
+        app.tabs[1].selection.click(1, false, false);
+        app.rotate_selected_pages(90);
+        assert!(app.tabs[1].session.dirty());
+        assert!(app.start_save_to(reopened_id, out.clone()));
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.pending_writes.is_empty()
+                    && app.pending_reloads.is_empty()
+                    && app.tabs[1].loading_probe.is_none()
+                    && !app.tabs[1].session.dirty()
+            }),
+            "save-over-source reload did not finish: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none(), "error: {:?}", app.error_dialog);
+        {
+            let tab = &app.tabs[1];
+            assert_eq!(tab.path, Some(out.clone()));
+            assert_eq!(tab.session.page_count(), 2);
+            assert!(!tab.session.dirty());
+            // Page 2 (index 1) got rotated +90 on top of its 0 rotation; the
+            // reloaded file reports that as the page's intrinsic rotation.
+            assert_eq!(tab.session.pages()[0].rotation, 90);
+            assert_eq!(tab.session.pages()[1].rotation, 90);
+            assert!(tab.selection.selected().is_empty());
+        }
+        assert!(app.tabs[0].session.dirty());
+    }
+
+    #[test]
+    fn dirty_close_prompts_confirm_cancel_and_window_cancel_close() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let png_path = temp.path().join("page.png");
+        png(&png_path, 64, 48, [30, 90, 200, 255]);
+
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![png_path.clone()]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.session.page_count() == 1 && !tab.textures.is_empty())
+            }),
+            "initial tab did not render: error={:?}",
+            app.error_dialog
+        );
+        // Clean tab closes immediately without a prompt.
+        app.request_close_tab(0);
+        assert!(app.tabs.is_empty());
+        assert!(app.close_prompt.is_none());
+
+        // Dirty tab: close request opens the prompt; Cancel keeps the tab.
+        app.open_path(png_path.clone());
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.loading_probe.is_none())
+            }),
+            "reopened tab did not load: error={:?}",
+            app.error_dialog
+        );
+        app.tabs[0].selection.click(0, false, false);
+        app.rotate_selected_pages(90);
+        assert!(app.tabs[0].session.dirty());
+        app.request_close_tab(0);
+        assert_eq!(
+            app.close_prompt,
+            Some(ClosePrompt {
+                target: CloseTarget::Tab(app.tabs[0].id)
+            })
+        );
+        assert_eq!(app.tabs.len(), 1);
+        frame(&mut app, &ctx);
+        app.confirm_close_prompt_cancel();
+        assert!(app.close_prompt.is_none());
+        assert_eq!(app.tabs.len(), 1);
+
+        // Discard closes the dirty tab.
+        app.request_close_tab(0);
+        assert!(app.close_prompt.is_some());
+        app.confirm_close_prompt_discard(&ctx);
+        assert!(app.close_prompt.is_none());
+        assert!(app.tabs.is_empty());
+
+        // Window close with a dirty tab: CancelClose is sent and a Window
+        // prompt is shown; Cancel keeps the tab open.
+        app.open_path(png_path);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.loading_probe.is_none())
+            }),
+            "tab did not load: error={:?}",
+            app.error_dialog
+        );
+        app.tabs[0].selection.click(0, false, false);
+        app.rotate_selected_pages(90);
+        assert!(app.tabs[0].session.dirty());
+        let output = frame_output(&mut app, &ctx, close_event_viewports());
+        assert!(
+            viewport_commands(&output).contains(&ViewportCommand::CancelClose),
+            "expected CancelClose, got {:?}",
+            viewport_commands(&output)
+        );
+        assert_eq!(
+            app.close_prompt,
+            Some(ClosePrompt {
+                target: CloseTarget::Window
+            })
+        );
+        app.confirm_close_prompt_cancel();
+        assert!(app.close_prompt.is_none());
+        assert_eq!(app.tabs.len(), 1);
+
+        // Window close with a clean tab is allowed (no CancelClose, no prompt).
+        app.history_step(false); // undo rotation -> clean again
+        assert!(!app.tabs[0].session.dirty());
+        let output = frame_output(&mut app, &ctx, close_event_viewports());
+        assert!(!viewport_commands(&output).contains(&ViewportCommand::CancelClose));
+        assert!(app.close_prompt.is_none());
+
+        // Window close + Discard closes every tab and asks the viewport to close.
+        app.tabs[0].selection.click(0, false, false);
+        app.rotate_selected_pages(90);
+        assert!(app.tabs[0].session.dirty());
+        let _output = frame_output(&mut app, &ctx, close_event_viewports());
+        assert!(matches!(
+            app.close_prompt,
+            Some(ClosePrompt {
+                target: CloseTarget::Window
+            })
+        ));
+        app.confirm_close_prompt_discard(&ctx);
+        assert!(app.tabs.is_empty());
+        assert!(app.close_prompt.is_none());
+        let output = frame_output(&mut app, &ctx, Default::default());
+        assert!(viewport_commands(&output).contains(&ViewportCommand::Close));
+    }
+
+    #[test]
+    fn insert_after_selection_orders_files_and_errors_leave_session_unchanged() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let a_png = temp.path().join("a.png");
+        let b_png = temp.path().join("b.png");
+        let c_png = temp.path().join("c.png");
+        let corrupt_png = temp.path().join("corrupt.png");
+        png(&a_png, 64, 48, [200, 40, 40, 255]);
+        png(&b_png, 80, 60, [40, 200, 80, 255]);
+        png(&c_png, 32, 24, [40, 80, 200, 255]);
+        std::fs::write(&corrupt_png, b"not an image").unwrap();
+
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![a_png.clone()]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.loading_probe.is_none() && !tab.textures.is_empty())
+            }),
+            "initial tab did not load: error={:?}",
+            app.error_dialog
+        );
+        let tab_id = app.tabs[0].id;
+        app.tabs[0].selection.click(0, false, false);
+        app.queue_insert_files(
+            tab_id,
+            FileInsertMode::InsertAfterSelection,
+            vec![b_png.clone(), c_png.clone()],
+        );
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs[0].session.page_count() == 3
+                    && app.insert_batches.is_empty()
+                    && app.pending_inserts.is_empty()
+            }),
+            "insert batch did not finish: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none());
+        {
+            let tab = &app.tabs[0];
+            let paths: Vec<PathBuf> = (0..3)
+                .map(|index| {
+                    thumbnail_worker_page(&tab.session, index)
+                        .unwrap()
+                        .source_path
+                })
+                .collect();
+            assert_eq!(paths, vec![a_png, b_png.clone(), c_png.clone()]);
+            // The pages inserted by the last file (index 2) are selected.
+            assert_eq!(
+                tab.selection.selected().iter().copied().collect::<Vec<_>>(),
+                vec![2]
+            );
+            assert!(tab.session.dirty());
+        }
+
+        // A failed probe shows an error, aborts the rest of its batch and
+        // leaves the session and selection untouched.
+        app.tabs[0].selection.click(0, false, false);
+        app.queue_insert_files(
+            tab_id,
+            FileInsertMode::InsertAfterSelection,
+            vec![corrupt_png.clone(), b_png.clone()],
+        );
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.error_dialog.is_some()
+                    && app.insert_batches.is_empty()
+                    && app.pending_inserts.is_empty()
+            }),
+            "corrupt insert did not fail"
+        );
+        let message = app.error_dialog.clone().unwrap();
+        assert!(message.contains("corrupt.png"), "message: {message}");
+        assert_eq!(app.tabs[0].session.page_count(), 3);
+        assert_eq!(
+            app.tabs[0]
+                .selection
+                .selected()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn close_save_flow_window_save_all_and_save_failure_keeps_tab() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !page2bit_core::pdfium::pdfium_available() {
+            eprintln!("skipping close-save test: PDFium library not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let a_png = temp.path().join("a.png");
+        let b_png = temp.path().join("b.png");
+        png(&a_png, 64, 48, [200, 40, 40, 255]);
+        png(&b_png, 80, 60, [40, 200, 80, 255]);
+
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![a_png.clone()]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.loading_probe.is_none() && !tab.textures.is_empty())
+            }),
+            "initial tab did not load: error={:?}",
+            app.error_dialog
+        );
+
+        // Dirty tab with a PDF path: Save in the close prompt writes the file
+        // and closes the tab once `PdfWritten` succeeds.
+        app.tabs[0].selection.click(0, false, false);
+        app.rotate_selected_pages(90);
+        let close_pdf = temp.path().join("close-save.pdf");
+        app.tabs[0].path = Some(close_pdf.clone());
+        app.request_close_tab(0);
+        assert!(matches!(
+            app.close_prompt,
+            Some(ClosePrompt {
+                target: CloseTarget::Tab(_)
+            })
+        ));
+        app.confirm_close_prompt_save();
+        assert!(app.close_prompt.is_none());
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.tabs.is_empty() && app.pending_writes.is_empty()
+            }),
+            "close-save did not finish: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none());
+        assert!(close_pdf.is_file());
+        assert!(std::fs::read(&close_pdf).unwrap().starts_with(b"%PDF"));
+
+        // Failure while closing: error modal, tab remains open and dirty.
+        app.open_path(a_png.clone());
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.loading_probe.is_none())
+            }),
+            "tab did not load: error={:?}",
+            app.error_dialog
+        );
+        app.tabs[0].selection.click(0, false, false);
+        app.rotate_selected_pages(90);
+        let missing = temp.path().join("missing-dir").join("fail.pdf");
+        app.tabs[0].path = Some(missing);
+        app.request_close_tab(0);
+        app.confirm_close_prompt_save();
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.pending_writes.is_empty() && app.error_dialog.is_some()
+            }),
+            "failing close-save did not surface an error"
+        );
+        assert!(app
+            .error_dialog
+            .as_deref()
+            .is_some_and(|message| message.contains("Не удалось сохранить PDF")));
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.tabs[0].session.dirty());
+        assert!(app.close_prompt.is_none());
+        app.error_dialog = None;
+        app.last_error = None;
+
+        // Second dirty tab, both with PDF paths: window close -> Save writes
+        // both files, closes all tabs and requests the viewport to close.
+        app.open_path(b_png);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs.len() == 2
+                    && app.tabs[1].loading_probe.is_none()
+                    && !app.tabs[1].textures.is_empty()
+            }),
+            "second tab did not load: error={:?}",
+            app.error_dialog
+        );
+        app.tabs[1].selection.click(0, false, false);
+        app.rotate_selected_pages(90);
+        let win1 = temp.path().join("win1.pdf");
+        let win2 = temp.path().join("win2.pdf");
+        app.tabs[0].path = Some(win1.clone());
+        app.tabs[1].path = Some(win2.clone());
+        assert!(app.tabs[0].session.dirty());
+        assert!(app.tabs[1].session.dirty());
+        let output = frame_output(&mut app, &ctx, close_event_viewports());
+        assert!(viewport_commands(&output).contains(&ViewportCommand::CancelClose));
+        assert!(matches!(
+            app.close_prompt,
+            Some(ClosePrompt {
+                target: CloseTarget::Window
+            })
+        ));
+        app.confirm_close_prompt_save();
+        assert!(app.close_prompt.is_none());
+        assert!(app.close_window_after_saves);
+        let start = Instant::now();
+        let mut saw_close = false;
+        loop {
+            let output = frame_output(&mut app, &ctx, Default::default());
+            if viewport_commands(&output).contains(&ViewportCommand::Close) {
+                saw_close = true;
+            }
+            if app.tabs.is_empty() && app.pending_writes.is_empty() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "window save-all did not finish: error={:?}",
+                app.error_dialog
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_close, "expected ViewportCommand::Close after save-all");
+        assert!(app.error_dialog.is_none(), "error: {:?}", app.error_dialog);
+        assert!(!app.close_window_after_saves);
+        assert!(win1.is_file() && std::fs::read(&win1).unwrap().starts_with(b"%PDF"));
+        assert!(win2.is_file() && std::fs::read(&win2).unwrap().starts_with(b"%PDF"));
+    }
+
+    #[test]
+    fn hotkeys_select_all_delete_undo_redo_and_escape() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let a_png = temp.path().join("a.png");
+        let b_png = temp.path().join("b.png");
+        png(&a_png, 64, 48, [200, 40, 40, 255]);
+        png(&b_png, 80, 60, [40, 200, 80, 255]);
+
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![a_png]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.loading_probe.is_none() && !tab.textures.is_empty())
+            }),
+            "initial tab did not load: error={:?}",
+            app.error_dialog
+        );
+        let tab_id = app.tabs[0].id;
+        app.queue_insert_files(tab_id, FileInsertMode::Append, vec![b_png]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs[0].session.page_count() == 2
+                    && app.pending_inserts.is_empty()
+                    && app.insert_batches.is_empty()
+            }),
+            "append did not finish: error={:?}",
+            app.error_dialog
+        );
+        let command = egui::Modifiers {
+            command: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        let shift_command = egui::Modifiers {
+            shift: true,
+            ..command
+        };
+
+        key_frame(&mut app, &ctx, Key::A, command);
+        assert_eq!(
+            app.tabs[0]
+                .selection
+                .selected()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        key_frame(&mut app, &ctx, Key::Escape, egui::Modifiers::NONE);
+        assert!(app.tabs[0].selection.selected().is_empty());
+
+        key_frame(&mut app, &ctx, Key::A, command);
+        key_frame(&mut app, &ctx, Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(app.tabs[0].session.page_count(), 0);
+        assert!(app.tabs[0].selection.selected().is_empty());
+        assert!(app.tabs[0].session.dirty());
+        key_frame(&mut app, &ctx, Key::Z, command);
+        assert_eq!(app.tabs[0].session.page_count(), 2);
+        assert!(app.tabs[0].selection.selected().is_empty());
+        key_frame(&mut app, &ctx, Key::Y, command);
+        assert_eq!(app.tabs[0].session.page_count(), 0);
+        key_frame(&mut app, &ctx, Key::Z, command);
+        assert_eq!(app.tabs[0].session.page_count(), 2);
+        key_frame(&mut app, &ctx, Key::Z, shift_command);
+        assert_eq!(app.tabs[0].session.page_count(), 0);
+        assert!(app.error_dialog.is_none());
+    }
+
+    #[test]
+    fn helper_name_and_extension_rules() {
+        let mut path = PathBuf::from("report");
+        ensure_pdf_extension(&mut path);
+        assert_eq!(path, PathBuf::from("report.pdf"));
+        let mut with_ext = PathBuf::from("report.txt");
+        ensure_pdf_extension(&mut with_ext);
+        assert_eq!(with_ext, PathBuf::from("report.txt"));
+        assert_eq!(file_title(Path::new("")), "Без имени");
+        assert!(is_pdf_path(Path::new("a.PDF")));
+        assert!(!is_pdf_path(Path::new("a.png")));
+        assert!(!is_pdf_path(Path::new("a")));
     }
 }

@@ -146,6 +146,16 @@ pub fn rerender_allowed(response_generation: u64, current_generation: u64) -> bo
     response_generation == current_generation
 }
 
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 fn worker_main(commands: Receiver<WorkerCommand>, events: Sender<WorkerEvent>) {
     let mut state = WorkerState::default();
     while let Ok(command) = commands.recv() {
@@ -350,6 +360,13 @@ fn handle_command(state: &mut WorkerState, command: WorkerCommand, events: &Send
             out,
             request_id,
         } => {
+            // Release cached open handles to the destination before atomically
+            // replacing it: Windows refuses to rename over a file that PDFium
+            // still has open, and later renders must observe the new contents.
+            state
+                .documents
+                .retain(|path, _| !same_file_path(path, &out));
+            state.sources.retain(|path, _| !same_file_path(path, &out));
             let result = guarded(|| write_pdf(&plan, &out).map_err(|err| err.message));
             WorkerEvent::PdfWritten {
                 request_id,

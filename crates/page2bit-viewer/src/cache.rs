@@ -95,6 +95,22 @@ impl LruTextureCache {
         }
     }
 
+    /// Drop every page and thumbnail texture belonging to `page_id` (all
+    /// rotations and scales). Returns the number of removed entries.
+    pub fn remove_page(&mut self, page_id: PageId) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|key, _| match key {
+            CacheKey::Page { page_id: id, .. } | CacheKey::Thumbnail { page_id: id, .. } => {
+                *id != page_id
+            }
+        });
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.total_bytes = self.entries.values().map(|entry| entry.bytes).sum();
+        }
+        removed
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;

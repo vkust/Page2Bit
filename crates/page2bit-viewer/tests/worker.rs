@@ -299,6 +299,105 @@ fn pdfium_worker_probe_render_text_thumbnail_region_write_and_survive_corrupt() 
 }
 
 #[test]
+fn pdfium_worker_write_pdf_over_open_source_succeeds_and_reloads() {
+    let _guard = PDFIUM_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !page2bit_core::pdfium::pdfium_available() {
+        eprintln!("skipping PDFium worker overwrite test: PDFium library not available");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("doc.pdf");
+    std::fs::copy(sample_pdf(), &copy).unwrap();
+    let worker = PdfWorker::spawn();
+
+    worker.send(WorkerCommand::ProbeSource {
+        path: copy.clone(),
+        request_id: 1,
+    });
+    let info = match wait_event(&worker, Duration::from_secs(30)) {
+        WorkerEvent::SourceProbed {
+            request_id: 1,
+            result: Ok(info),
+            ..
+        } => info,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(info.page_count, 3);
+
+    // Rendering loads the document into the worker's open-document cache; on
+    // Windows an open PDFium handle must not block atomically replacing the
+    // same file on Save.
+    let page0 = worker_page(&copy, &info.kind, 0, 0);
+    worker.send(WorkerCommand::RenderPage {
+        page: page0.clone(),
+        scale: 0.5,
+        generation: 1,
+        request_id: 2,
+    });
+    match wait_event(&worker, Duration::from_secs(30)) {
+        WorkerEvent::PageRendered {
+            request_id: 2,
+            result: Ok(_),
+            ..
+        } => {}
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Overwrite the open source with a 2-page subset.
+    let mut set = PageSet::new();
+    let source_id = set.add_source(info.clone());
+    set.insert_source(source_id, Some(&[0, 2]), None).unwrap();
+    let plan = save_plan(&set, None).unwrap();
+    worker.send(WorkerCommand::WritePdf {
+        plan,
+        out: copy.clone(),
+        request_id: 3,
+    });
+    match wait_event(&worker, Duration::from_secs(30)) {
+        WorkerEvent::PdfWritten {
+            request_id: 3,
+            result: Ok(()),
+            ..
+        } => {}
+        other => panic!("saving over an open source failed: {other:?}"),
+    }
+
+    // The worker must see the new file contents afterwards (2 pages, renders).
+    worker.send(WorkerCommand::ProbeSource {
+        path: copy.clone(),
+        request_id: 4,
+    });
+    let reloaded = match wait_event(&worker, Duration::from_secs(30)) {
+        WorkerEvent::SourceProbed {
+            request_id: 4,
+            result: Ok(info),
+            ..
+        } => info,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(reloaded.page_count, 2);
+    let page0_new = worker_page(&copy, &reloaded.kind, 0, 0);
+    worker.send(WorkerCommand::RenderPage {
+        page: page0_new,
+        scale: 0.5,
+        generation: 2,
+        request_id: 5,
+    });
+    match wait_event(&worker, Duration::from_secs(30)) {
+        WorkerEvent::PageRendered {
+            request_id: 5,
+            result: Ok(rendered),
+            ..
+        } => assert!(!rendered.rgba.is_empty()),
+        other => panic!("unexpected event: {other:?}"),
+    }
+    drop(worker);
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+#[test]
 fn image_source_worker_works_without_pdfium() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("page.png");
