@@ -14,7 +14,9 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat};
 
 use crate::error::{PdftoallError, Result};
-use crate::image_input::{decode_gif, decode_tiff, encode_jpeg, flatten_on_white, image_error};
+use crate::image_input::{
+    decode_gif, decode_tiff, encode_jpeg, flatten_on_white, image_error, serialize_pdf,
+};
 
 const DEFAULT_DPI: f64 = 96.0;
 const MIN_DPI: f64 = 1.0;
@@ -38,6 +40,9 @@ struct FrameMeta {
     height: u32,
     orientation: u32,
     dpi: Option<(f64, f64)>,
+    /// Component count from the JPEG SOF marker (1 = gray, 3 = YCbCr/RGB,
+    /// 4 = CMYK/YCCK); `None` for non-JPEG frames.
+    jpeg_components: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -327,6 +332,7 @@ fn parse_png_meta(raw: &[u8]) -> Option<FrameMeta> {
         height,
         orientation,
         dpi,
+        jpeg_components: None,
     })
 }
 
@@ -337,6 +343,7 @@ fn parse_jpeg_meta(raw: &[u8]) -> Option<FrameMeta> {
     let mut pos = 2usize;
     let mut width = None;
     let mut height = None;
+    let mut components = None;
     let mut jfif_dpi = None;
     let mut exif_seen = false;
     let mut exif_orientation = 1u32;
@@ -370,9 +377,10 @@ fn parse_jpeg_meta(raw: &[u8]) -> Option<FrameMeta> {
         let payload = &raw[payload_start..segment_end];
         match marker {
             0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
-                if payload.len() >= 5 {
+                if payload.len() >= 6 {
                     height = Some(u32::from(u16::from_be_bytes([payload[1], payload[2]])));
                     width = Some(u32::from(u16::from_be_bytes([payload[3], payload[4]])));
+                    components = Some(payload[5]);
                 }
             }
             0xE0 if payload.len() >= 12 && payload.starts_with(b"JFIF\0") => {
@@ -411,6 +419,7 @@ fn parse_jpeg_meta(raw: &[u8]) -> Option<FrameMeta> {
         height,
         orientation: exif_orientation,
         dpi: exif_dpi.or(jfif_dpi),
+        jpeg_components: components,
     })
 }
 
@@ -431,6 +440,7 @@ fn generic_meta(raw: &[u8]) -> Result<FrameMeta> {
         height,
         orientation: normalize_orientation(orientation),
         dpi: None,
+        jpeg_components: None,
     })
 }
 
@@ -462,6 +472,7 @@ fn frame_metas(raw: &[u8], format: ImageFormat) -> Result<Vec<FrameMeta>> {
                                 height,
                                 orientation: frame.orientation,
                                 dpi: frame.dpi,
+                                jpeg_components: None,
                             });
                         }
                         _ => {
@@ -485,6 +496,7 @@ fn frame_metas(raw: &[u8], format: ImageFormat) -> Result<Vec<FrameMeta>> {
                     height: frame.height(),
                     orientation: 1,
                     dpi: None,
+                    jpeg_components: None,
                 })
                 .collect())
         }
@@ -500,6 +512,7 @@ fn frame_metas(raw: &[u8], format: ImageFormat) -> Result<Vec<FrameMeta>> {
                     height: frame.height(),
                     orientation: 1,
                     dpi: None,
+                    jpeg_components: None,
                 })
                 .collect())
         }
@@ -585,29 +598,28 @@ fn single_page_pdf(
     image.extend_from_slice(b"\nendstream");
     objects.push(image);
 
-    let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
-    let mut offsets: Vec<usize> = vec![0];
-    for (index, object) in objects.iter().enumerate() {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
-        out.extend_from_slice(object);
-        out.extend_from_slice(b"\nendobj\n");
+    serialize_pdf(&objects)
+}
+
+fn verbatim_jpeg_color_space(
+    format: ImageFormat,
+    single_frame: bool,
+    orientation: u32,
+    meta: FrameMeta,
+    frame: &DynamicImage,
+) -> Option<&'static str> {
+    if format != ImageFormat::Jpeg || !single_frame || orientation != 1 {
+        return None;
     }
-    let xref_offset = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
-    out.extend_from_slice(b"0000000000 65535 f \n");
-    for offset in offsets.iter().skip(1) {
-        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    // `image` converts 4-component CMYK/YCCK JPEGs to RGB8 during decoding,
+    // but the raw stream remains 4-component CMYK. Only 1- and 3-component
+    // JPEGs may be embedded verbatim with DeviceGray/DeviceRGB; other streams
+    // are re-encoded from the decoded RGB pixels.
+    match meta.jpeg_components {
+        Some(1) if matches!(frame, DynamicImage::ImageLuma8(_)) => Some("/DeviceGray"),
+        Some(3) if matches!(frame, DynamicImage::ImageRgb8(_)) => Some("/DeviceRGB"),
+        _ => None,
     }
-    out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
-            objects.len() + 1
-        )
-        .as_bytes(),
-    );
-    out
 }
 
 pub fn image_page_to_pdf(path: &Path, page_index: usize, out: &Path) -> Result<()> {
@@ -627,28 +639,19 @@ pub fn image_page_to_pdf(path: &Path, page_index: usize, out: &Path) -> Result<(
     let frame = &mut frames[page_index];
     let info = resolve_image_geometry(frame.width(), frame.height(), orientation, meta.dpi);
 
-    let plain_jpeg = format == ImageFormat::Jpeg
-        && single_frame
-        && orientation == 1
-        && matches!(
-            frame,
-            DynamicImage::ImageRgb8(_) | DynamicImage::ImageLuma8(_)
-        );
-    let (data, color_space, image_width, image_height) = if plain_jpeg {
-        let color_space = if matches!(frame, DynamicImage::ImageLuma8(_)) {
-            "/DeviceGray"
+    let verbatim_color_space =
+        verbatim_jpeg_color_space(format, single_frame, orientation, meta, frame);
+    let (data, color_space, image_width, image_height) =
+        if let Some(color_space) = verbatim_color_space {
+            (raw.clone(), color_space, info.width_px, info.height_px)
         } else {
-            "/DeviceRGB"
+            apply_exif_orientation(frame, orientation);
+            let image_width = frame.width();
+            let image_height = frame.height();
+            let rgb = flatten_on_white(frame);
+            let jpeg = encode_jpeg(&rgb, 95)?;
+            (jpeg, "/DeviceRGB", image_width, image_height)
         };
-        (raw.clone(), color_space, info.width_px, info.height_px)
-    } else {
-        apply_exif_orientation(frame, orientation);
-        let image_width = frame.width();
-        let image_height = frame.height();
-        let rgb = flatten_on_white(frame);
-        let jpeg = encode_jpeg(&rgb, 95)?;
-        (jpeg, "/DeviceRGB", image_width, image_height)
-    };
     let pdf = single_page_pdf(
         &data,
         color_space,
@@ -806,5 +809,82 @@ mod tests {
         assert!((info.dpi - 200.0).abs() < 1e-9, "dpi {}", info.dpi);
         assert!((info.width_pt - 36.0).abs() < 1e-6);
         assert!((info.height_pt - 18.0).abs() < 1e-6);
+    }
+
+    fn minimal_jpeg_header(components: u8, width: u16, height: u16) -> Vec<u8> {
+        let payload_len = 6 + 3 * usize::from(components);
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xC0];
+        out.extend_from_slice(&((payload_len + 2) as u16).to_be_bytes());
+        out.push(8);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.push(components);
+        out.extend(std::iter::repeat_n(0u8, 3 * usize::from(components)));
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn parse_jpeg_meta_records_sof_component_count() {
+        for components in [1u8, 3, 4] {
+            let meta = parse_jpeg_meta(&minimal_jpeg_header(components, 120, 80)).unwrap();
+            assert_eq!(meta.width, 120);
+            assert_eq!(meta.height, 80);
+            assert_eq!(meta.jpeg_components, Some(components));
+        }
+        assert!(parse_jpeg_meta(&minimal_jpeg_header(3, 0, 80)).is_none());
+    }
+
+    #[test]
+    fn verbatim_jpeg_allows_only_1_or_3_sof_components() {
+        let rgb = DynamicImage::ImageRgb8(image::RgbImage::new(2, 2));
+        let gray = DynamicImage::ImageLuma8(image::GrayImage::new(2, 2));
+        let meta_with = |components: Option<u8>| FrameMeta {
+            width: 2,
+            height: 2,
+            orientation: 1,
+            dpi: None,
+            jpeg_components: components,
+        };
+        assert_eq!(
+            verbatim_jpeg_color_space(ImageFormat::Jpeg, true, 1, meta_with(Some(3)), &rgb),
+            Some("/DeviceRGB")
+        );
+        assert_eq!(
+            verbatim_jpeg_color_space(ImageFormat::Jpeg, true, 1, meta_with(Some(1)), &gray),
+            Some("/DeviceGray")
+        );
+        // 4-component CMYK/YCCK decoded to RGB must be re-encoded, not embedded
+        // as DeviceRGB over a 4-component stream.
+        assert_eq!(
+            verbatim_jpeg_color_space(ImageFormat::Jpeg, true, 1, meta_with(Some(4)), &rgb),
+            None
+        );
+        // Missing SOF component count, rotation, multi-frame, non-JPEG, or a
+        // decoded color that does not match the SOF count also disallow it.
+        assert_eq!(
+            verbatim_jpeg_color_space(ImageFormat::Jpeg, true, 1, meta_with(None), &rgb),
+            None
+        );
+        assert_eq!(
+            verbatim_jpeg_color_space(ImageFormat::Jpeg, true, 6, meta_with(Some(3)), &rgb),
+            None
+        );
+        assert_eq!(
+            verbatim_jpeg_color_space(ImageFormat::Jpeg, false, 1, meta_with(Some(3)), &rgb),
+            None
+        );
+        assert_eq!(
+            verbatim_jpeg_color_space(ImageFormat::Png, true, 1, meta_with(Some(3)), &rgb),
+            None
+        );
+        assert_eq!(
+            verbatim_jpeg_color_space(ImageFormat::Jpeg, true, 1, meta_with(Some(1)), &rgb),
+            None
+        );
+        assert_eq!(
+            verbatim_jpeg_color_space(ImageFormat::Jpeg, true, 1, meta_with(Some(3)), &gray),
+            None
+        );
     }
 }

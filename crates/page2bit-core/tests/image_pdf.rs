@@ -167,6 +167,33 @@ fn image_page_to_pdf_rejects_out_of_range_frame() {
     assert_eq!(err.kind, ErrorKind::Input);
 }
 
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+#[test]
+fn grayscale_jpeg_is_embedded_verbatim_as_device_gray() {
+    let tmp = tempfile::tempdir().unwrap();
+    let jpg = tmp.path().join("gray.jpg");
+    let gray = image::GrayImage::from_pixel(64, 32, image::Luma([128]));
+    gray.save(&jpg).unwrap();
+    let raw = fs::read(&jpg).unwrap();
+    let infos = image_page_infos(&jpg).unwrap();
+    assert_eq!(infos.len(), 1);
+    assert_eq!((infos[0].width_px, infos[0].height_px), (64, 32));
+    let pdf = tmp.path().join("gray.pdf");
+    image_page_to_pdf(&jpg, 0, &pdf).unwrap();
+    let bytes = fs::read(&pdf).unwrap();
+    assert!(
+        contains_bytes(&bytes, &raw),
+        "grayscale JPEG bytes should be embedded verbatim"
+    );
+    assert!(contains_bytes(&bytes, b"/ColorSpace /DeviceGray"));
+    assert!(!contains_bytes(&bytes, b"/ColorSpace /DeviceRGB"));
+}
+
 #[test]
 fn image_page_to_pdf_preserves_plain_jpeg_bytes_verbatim() {
     let tmp = tempfile::tempdir().unwrap();
@@ -182,6 +209,7 @@ fn image_page_to_pdf_preserves_plain_jpeg_bytes_verbatim() {
             .any(|window| window == raw.as_slice()),
         "plain JPEG bytes should be embedded without re-encoding"
     );
+    assert!(contains_bytes(&bytes, b"/ColorSpace /DeviceRGB"));
 
     // Oriented JPEG is re-encoded so raw bytes must not appear verbatim.
     let rotated = tmp.path().join("rotated.jpg");
