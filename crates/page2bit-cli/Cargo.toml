@@ -1,0 +1,27 @@
+[package]
+name = "page2bit-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Page2Bit CLI and pdftoall compatibility binaries"
+
+[dependencies]
+page2bit-api = { path = "../page2bit-api" }
+page2bit-core = { path = "../page2bit-core" }
+serde_json = "1"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+tempfile = "3"
+
+[lib]
+name = "page2bit_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pdftoall"
+path = "src/bin/pdftoall.rs"
+
+[[bin]]
+name = "pdftoall-api"
+path = "src/bin/pdftoall-api.rs"

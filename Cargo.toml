@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/page2bit-core", "crates/page2bit-render"]
+members = ["crates/page2bit-core", "crates/page2bit-render", "crates/page2bit-api", "crates/page2bit-cli"]
 exclude = ["desktop"]
 
 [workspace.package]

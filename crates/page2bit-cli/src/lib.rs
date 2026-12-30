@@ -1,4 +1,4 @@
-//! PdfToAll CLI: `pdftoall` / `python -m pdftoall`, matching `cli.py`.
+//! Page2Bit CLI: `pdftoall` / `page2bit`, matching `cli.py`.
 
 use std::env;
 use std::fs;
@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::api;
-use crate::engines::available_engines;
-use crate::error::PdftoallError;
-use crate::image_input::is_image_file;
-use crate::libreoffice::{convert_with_libreoffice, uno_filter, uno_supported_formats};
-use crate::pipeline::{convert, detect, normalize_format, ConvertOptions, ProgressRef};
-use crate::unidoc_pack::normalize_path;
-use crate::VERSION;
+use page2bit_api::serve;
+use page2bit_core::engines::available_engines;
+use page2bit_core::error::PdftoallError;
+use page2bit_core::image_input::is_image_file;
+use page2bit_core::libreoffice::{convert_with_libreoffice, uno_filter, uno_supported_formats};
+use page2bit_core::pipeline::{convert, detect, normalize_format, ConvertOptions, ProgressRef};
+use page2bit_core::unidoc_pack::normalize_path;
+use page2bit_core::VERSION;
 
 type ProgressBox = Box<dyn FnMut(f64, &str)>;
 
@@ -40,8 +40,8 @@ fn install_interrupt_handler() {
 #[cfg(not(windows))]
 fn install_interrupt_handler() {}
 
-fn usage() -> String {
-    "usage: pdftoall {convert,info,engines,serve} ...".to_string()
+fn usage(program: &str) -> String {
+    format!("usage: {program} {{convert,info,engines,serve}} ...")
 }
 
 fn error(code: i32, message: &str) -> i32 {
@@ -144,7 +144,7 @@ struct ConvertArgs {
     json: bool,
 }
 
-fn parse_convert_args(args: &[String]) -> Result<Option<ConvertArgs>, String> {
+fn parse_convert_args(program: &str, args: &[String]) -> Result<Option<ConvertArgs>, String> {
     let mut parsed = ConvertArgs {
         sources: Vec::new(),
         out_dir: None,
@@ -170,7 +170,7 @@ fn parse_convert_args(args: &[String]) -> Result<Option<ConvertArgs>, String> {
             continue;
         }
         if arg == "-h" || arg == "--help" {
-            println!("{}", usage());
+            println!("{}", usage(program));
             return Ok(None);
         }
         let (flag, inline_value) = match arg.split_once('=') {
@@ -276,9 +276,9 @@ fn run_libreoffice_cli(
     Ok(produced)
 }
 
-fn convert_command(args: &[String]) -> i32 {
+fn convert_command(program: &str, args: &[String]) -> i32 {
     install_interrupt_handler();
-    let parsed = match parse_convert_args(args) {
+    let parsed = match parse_convert_args(program, args) {
         Ok(Some(parsed)) => parsed,
         Ok(None) => return 0,
         Err(err) => return error(2, &err),
@@ -513,30 +513,31 @@ fn serve_command(args: &[String]) -> i32 {
         }
         index += 1;
     }
-    match api::serve(&host, port) {
+    match serve(&host, port) {
         Ok(()) => 0,
         Err(err) => error(2, &format!("cannot start API server: {err}")),
     }
 }
 
-/// Entry point used by the binaries and tests.
-pub fn run(args: Vec<String>) -> i32 {
+/// Entry point used by the binaries and tests. `program` is the displayed
+/// binary name (`pdftoall` for compatibility bins, `page2bit` for the viewer).
+pub fn run(program: &str, args: Vec<String>) -> i32 {
     if args.is_empty() {
-        eprintln!("{}", usage());
+        eprintln!("{}", usage(program));
         return 2;
     }
     let first = args[0].as_str();
     if first == "--version" {
-        println!("pdftoall {VERSION}");
+        println!("{program} {VERSION}");
         return 0;
     }
     if first == "-h" || first == "--help" {
-        println!("{}", usage());
+        println!("{}", usage(program));
         return 0;
     }
     let rest = &args[1..];
     match first {
-        "convert" => convert_command(rest),
+        "convert" => convert_command(program, rest),
         "info" => info_command(rest),
         "engines" => {
             if !rest.is_empty() {

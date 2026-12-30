@@ -52,7 +52,7 @@ fn version_and_engines() {
     assert_eq!(version.status, 0);
     assert_eq!(
         version.stdout.trim(),
-        format!("pdftoall {}", env!("CARGO_PKG_VERSION"))
+        format!("pdftoall {}", page2bit_core::VERSION)
     );
     let engines = run(&["engines"]);
     assert_eq!(engines.status, 0);

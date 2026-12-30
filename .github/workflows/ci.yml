@@ -42,7 +42,7 @@ jobs:
         run: cargo test --locked --workspace
       - name: Release binary smoke (Linux)
         run: |
-          cargo build --locked --release -p page2bit-core --bin pdftoall
+          cargo build --locked --release -p page2bit-cli --bin pdftoall
           ./target/release/pdftoall --version
           ./target/release/pdftoall info docs/desktop.png > /dev/null
           mkdir -p /tmp/pdftoall-smoke

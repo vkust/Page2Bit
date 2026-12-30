@@ -651,6 +651,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "page2bit-api"
+version = "0.1.43"
+dependencies = [
+ "base64 0.22.1",
+ "image",
+ "page2bit-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "page2bit-cli"
+version = "0.1.43"
+dependencies = [
+ "image",
+ "page2bit-api",
+ "page2bit-core",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "page2bit-core"
 version = "0.1.43"
 dependencies = [

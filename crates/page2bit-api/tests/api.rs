@@ -286,11 +286,11 @@ fn file_url(path: &Path) -> String {
 
 #[test]
 fn api_end_to_end() {
-    let listener = page2bit_core::api::bind("127.0.0.1", 0).unwrap();
+    let listener = page2bit_api::bind("127.0.0.1", 0).unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = page2bit_core::api::ApiState::new();
+    let state = page2bit_api::ApiState::new();
     thread::spawn(move || {
-        let _ = page2bit_core::api::serve_listener(listener, state);
+        let _ = page2bit_api::serve_listener(listener, state);
     });
 
     // Health and CORS.
@@ -298,7 +298,7 @@ fn api_end_to_end() {
     assert_eq!(health.status, 200);
     let payload = health.json();
     assert_eq!(payload["status"], "ok");
-    assert_eq!(payload["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(payload["version"], page2bit_core::VERSION);
     assert_eq!(payload["engines"]["native"], true);
 
     for origin in [

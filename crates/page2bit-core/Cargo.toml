@@ -22,11 +22,3 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 [lib]
 name = "page2bit_core"
 path = "src/lib.rs"
-
-[[bin]]
-name = "pdftoall"
-path = "src/bin/pdftoall.rs"
-
-[[bin]]
-name = "pdftoall-api"
-path = "src/bin/pdftoall-api.rs"

@@ -14,10 +14,10 @@ use serde_json::{json, Value};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-use crate::error::{ErrorKind, PdftoallError, Result};
-use crate::image_input::is_supported_input_name;
-use crate::libreoffice::{convert_with_libreoffice, uno_filter};
-use crate::pipeline::{convert, normalize_format, ConvertOptions, SUPPORTED};
+use page2bit_core::error::{ErrorKind, PdftoallError, Result};
+use page2bit_core::image_input::is_supported_input_name;
+use page2bit_core::libreoffice::{convert_with_libreoffice, uno_filter};
+use page2bit_core::pipeline::{convert, normalize_format, ConvertOptions, SUPPORTED};
 
 const UNSAFE_NAME_CHARS: [char; 9] = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
 

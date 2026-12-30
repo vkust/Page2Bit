@@ -18,7 +18,7 @@ echo "== version $VERSION, $(uname -m) =="
 rm -rf "$DIST" "$BUILD/smoke"
 mkdir -p "$DIST/packages" "$DIST/pdftoall" "$BUILD/smoke"
 
-cargo build --release --locked -p page2bit-core --bin pdftoall
+cargo build --release --locked -p page2bit-cli --bin pdftoall
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 ARTIFACT="$TARGET_DIR/release/pdftoall"
 test -x "$ARTIFACT"

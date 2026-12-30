@@ -1,11 +1,8 @@
-//! PdfToAll Rust port: pipeline, CLI, local HTTP API, jobs and UniDoc pack.
+//! Page2Bit core: conversion pipeline, engines and UniDoc pack.
 
-pub mod api;
-pub mod cli;
 pub mod engines;
 pub mod error;
 pub mod image_input;
-pub mod jobs;
 pub mod libreoffice;
 pub mod pipeline;
 pub mod unidoc;

@@ -13,14 +13,17 @@ use std::thread;
 
 use serde_json::{json, Map, Value};
 
-use crate::engines::available_engines;
-use crate::error::{ErrorKind, PdftoallError};
-use crate::image_input::is_supported_input_name;
+use page2bit_core::engines::available_engines;
+use page2bit_core::error::{ErrorKind, PdftoallError};
+use page2bit_core::image_input::is_supported_input_name;
+use page2bit_core::libreoffice::convert_with_libreoffice;
+use page2bit_core::pipeline::{convert, detect, normalize_format, ConvertOptions, SUPPORTED};
+use page2bit_core::unidoc_pack::{
+    install_unidoc_pack, remove_unidoc_pack, unidoc_status, PackProgress,
+};
+use page2bit_core::VERSION;
+
 use crate::jobs::JobManager;
-use crate::libreoffice::convert_with_libreoffice;
-use crate::pipeline::{convert, detect, normalize_format, ConvertOptions, SUPPORTED};
-use crate::unidoc_pack::{install_unidoc_pack, remove_unidoc_pack, unidoc_status, PackProgress};
-use crate::VERSION;
 
 pub struct ApiState {
     pub jobs: JobManager,
@@ -614,7 +617,7 @@ fn convert_response(request: &Request) -> Response {
     }
     let src_str = src.to_string_lossy().into_owned();
     let tmp_str = dir.path().to_string_lossy().into_owned();
-    let produced_result: crate::error::Result<Vec<(String, String)>> = if libreoffice {
+    let produced_result: page2bit_core::error::Result<Vec<(String, String)>> = if libreoffice {
         let mut produced = Vec::new();
         for fmt in &wanted {
             match convert_with_libreoffice(&src_str, fmt, Some(&tmp_str)) {
