@@ -9,7 +9,7 @@
 
 use std::ops::Range;
 
-use egui::{pos2, Pos2};
+use egui::{pos2, Pos2, Rect};
 
 /// Canvas points per PDF point at zoom 1.0 (96 dpi vs 72 dpi).
 pub const PIXELS_PER_POINT: f32 = 96.0 / 72.0;
@@ -138,6 +138,36 @@ pub fn screen_to_display(page_origin: Pos2, zoom: f32, point_screen: Pos2) -> [f
         (f64::from(point_screen.x) - f64::from(page_origin.x)) / scale,
         (f64::from(point_screen.y) - f64::from(page_origin.y)) / scale,
     ]
+}
+
+/// Screen/canvas rectangle for a glyph or search bbox in displayed page
+/// coordinates (pt). `bbox_display_pt` is `[x0, y0, x1, y1]`; corners in any
+/// order are normalized so the result is always a well-formed rect. Non-finite
+/// boxes map to [`Rect::NOTHING`].
+pub fn glyph_rect_screen(page_origin: Pos2, zoom: f32, bbox_display_pt: [f64; 4]) -> Rect {
+    if !bbox_display_pt.iter().all(|value| value.is_finite()) {
+        return Rect::NOTHING;
+    }
+    let min_pt = [
+        bbox_display_pt[0].min(bbox_display_pt[2]),
+        bbox_display_pt[1].min(bbox_display_pt[3]),
+    ];
+    let max_pt = [
+        bbox_display_pt[0].max(bbox_display_pt[2]),
+        bbox_display_pt[1].max(bbox_display_pt[3]),
+    ];
+    let min = display_to_screen(page_origin, zoom, min_pt);
+    let max = display_to_screen(page_origin, zoom, max_pt);
+    let normalized_min = pos2(min.x.min(max.x), min.y.min(max.y));
+    let normalized_max = pos2(min.x.max(max.x), min.y.max(max.y));
+    if !normalized_min.x.is_finite()
+        || !normalized_min.y.is_finite()
+        || !normalized_max.x.is_finite()
+        || !normalized_max.y.is_finite()
+    {
+        return Rect::NOTHING;
+    }
+    Rect::from_min_max(normalized_min, normalized_max)
 }
 
 /// Positions and sizes of all pages in the vertical canvas.

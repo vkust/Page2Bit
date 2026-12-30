@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod selection;
+pub mod text_layer;
 pub mod thumbnails;
 pub mod view;
 pub mod worker;

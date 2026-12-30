@@ -3,10 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use page2bit_core::page_set::{PageId, PageSet, SourceInfo, SourceKind};
-use page2bit_viewer::cache::{CacheKey, LruTextureCache};
+use page2bit_viewer::cache::{CacheKey, LruTextureCache, TextCacheKey, TextLayerCache};
 use page2bit_viewer::selection::PageSelection;
+use page2bit_viewer::text_layer::{SearchHit, SearchState, TextSelection};
 use page2bit_viewer::thumbnails::THUMBNAIL_CACHE_BUDGET_BYTES;
 use page2bit_viewer::view::{effective_rotation, PageLayout, ViewState, PIXELS_PER_POINT};
 use page2bit_viewer::worker::WorkerPage;
@@ -83,6 +85,51 @@ pub fn thumbnail_worker_page(session: &PageSet, page_index: usize) -> Option<Wor
     worker_page_for_rotation(session, page_index, rotation)
 }
 
+/// In-flight multi-page text search for one tab. Results are collected here
+/// until every page has been searched (or the run is cancelled by a newer
+/// query, a rotation change or a page operation); only then are they handed
+/// to [`SearchState::set_results`].
+#[derive(Clone, Debug, Default)]
+pub struct SearchRun {
+    /// Trimmed query being searched.
+    pub query: String,
+    /// Generation token matched against worker responses.
+    pub generation: u64,
+    pub active: bool,
+    pub cancelled: bool,
+    /// Next session page index to process.
+    pub next_page: usize,
+    pub total_pages: usize,
+    pub searched_pages: usize,
+    /// Request id of the page currently being extracted, if any.
+    pub in_flight: Option<u64>,
+    pub collected: Vec<SearchHit>,
+}
+
+impl SearchRun {
+    pub fn start(query: String, generation: u64, total_pages: usize) -> Self {
+        Self {
+            query,
+            generation,
+            active: true,
+            cancelled: false,
+            next_page: 0,
+            total_pages,
+            searched_pages: 0,
+            in_flight: None,
+            collected: Vec::new(),
+        }
+    }
+
+    /// Cancel the run while keeping its query for the "cancelled" status.
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.cancelled = true;
+        self.in_flight = None;
+        self.collected.clear();
+    }
+}
+
 pub struct DocumentTab {
     pub id: u64,
     /// Session save path (initially the opened file path; `None` for
@@ -110,8 +157,34 @@ pub struct DocumentTab {
     pub loading_probe: Option<u64>,
     /// Page index to scroll to on the next canvas pass.
     pub page_goto: Option<usize>,
+    /// Exact vertical scroll offset to apply on the next canvas pass (search
+    /// match navigation); takes precedence over `page_goto`.
+    pub scroll_to_y: Option<f32>,
     /// Layout computed on the last canvas pass.
     pub layout: PageLayout,
+    /// Canvas viewport height observed on the last canvas pass.
+    pub viewport_height: f32,
+    /// Extracted text layers keyed by page id + effective rotation.
+    pub texts: TextLayerCache,
+    /// Text keys whose extraction failed for the current tab state.
+    pub text_failed: HashSet<TextCacheKey>,
+    /// Bumped whenever the session is rebuilt (new source/page ids); responses
+    /// from requests issued under an older epoch are discarded.
+    pub text_epoch: u64,
+    /// Text selection within the layer identified by `text_selection_key`.
+    pub text_selection: TextSelection,
+    /// Page id + rotation of the text layer `text_selection` belongs to.
+    pub text_selection_key: Option<TextCacheKey>,
+    /// Completed search hits for the document.
+    pub search: SearchState,
+    /// Whether the search bar is open for this tab.
+    pub search_open: bool,
+    /// Current (possibly in-flight) search run.
+    pub search_run: SearchRun,
+    /// Request keyboard focus for the search input on the next frame.
+    pub search_focus_requested: bool,
+    /// Timestamp of the last search input edit awaiting the debounce delay.
+    pub search_edit_at: Option<Instant>,
 }
 
 impl DocumentTab {
@@ -133,8 +206,42 @@ impl DocumentTab {
             thumb_failed: HashSet::new(),
             loading_probe: Some(probe_request_id),
             page_goto: None,
+            scroll_to_y: None,
             layout: PageLayout::default(),
+            viewport_height: 0.0,
+            texts: TextLayerCache::new(),
+            text_failed: HashSet::new(),
+            text_epoch: 0,
+            text_selection: TextSelection::default(),
+            text_selection_key: None,
+            search: SearchState::default(),
+            search_open: false,
+            search_run: SearchRun::default(),
+            search_focus_requested: false,
+            search_edit_at: None,
         }
+    }
+
+    /// Drop selection and search interaction state whose coordinates or page
+    /// indices refer to an old view/session, keeping cached text layers.
+    pub fn clear_text_interaction(&mut self, close_search: bool) {
+        self.text_selection.clear();
+        self.text_selection_key = None;
+        self.search_run = SearchRun::default();
+        self.search.clear();
+        self.search_edit_at = None;
+        if close_search {
+            self.search_open = false;
+            self.search_focus_requested = false;
+        }
+    }
+
+    /// Drop every text layer and interaction state (new/replaced source).
+    pub fn reset_text_state(&mut self, close_search: bool) {
+        self.text_epoch = self.text_epoch.wrapping_add(1);
+        self.texts.clear();
+        self.text_failed.clear();
+        self.clear_text_interaction(close_search);
     }
 
     /// Fill the tab with the probed source and all of its pages.
@@ -149,7 +256,9 @@ impl DocumentTab {
         self.view = ViewState::default();
         self.layout = PageLayout::default();
         self.page_goto = Some(0);
+        self.scroll_to_y = None;
         self.selection.clear();
+        self.reset_text_state(true);
         self.invalidate();
         Ok(())
     }
@@ -192,6 +301,8 @@ impl DocumentTab {
         self.thumb_failed.clear();
         self.loading_probe = None;
         self.layout = PageLayout::default();
+        self.scroll_to_y = None;
+        self.reset_text_state(true);
         self.invalidate();
         Ok(())
     }
@@ -215,6 +326,16 @@ impl DocumentTab {
         for &page_id in page_ids {
             self.textures.remove_page(page_id);
             self.thumbnails.remove_page(page_id);
+            self.texts.remove_page(page_id);
+        }
+        self.text_failed
+            .retain(|key| !page_ids.contains(&key.page_id));
+        if self
+            .text_selection_key
+            .is_some_and(|key| page_ids.contains(&key.page_id))
+        {
+            self.text_selection.clear();
+            self.text_selection_key = None;
         }
         self.thumb_pending.retain(|_, key| match key {
             CacheKey::Thumbnail { page_id, .. } => !page_ids.contains(page_id),

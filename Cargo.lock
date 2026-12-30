@@ -2032,6 +2032,7 @@ dependencies = [
 name = "page2bit-viewer"
 version = "0.1.43"
 dependencies = [
+ "arboard",
  "eframe",
  "egui",
  "image",

@@ -4,25 +4,29 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::CreationContext;
 use egui::{
     pos2, Align2, Button, Color32, ColorImage, Context, CursorIcon, DragValue, FontId, Frame, Id,
-    Key, Label, Layout, Modal, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
-    ThemePreference, Ui, Vec2, ViewportCommand,
+    Key, Label, Layout, Modal, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
+    TextEdit, ThemePreference, Ui, Vec2, ViewportCommand,
 };
 use page2bit_core::page_set::{save_plan, PageId, SavePlan, SourceInfo};
-use page2bit_core::pdf_view::RenderedPage;
-use page2bit_viewer::cache::CacheKey;
+use page2bit_core::pdf_view::{search_page, PageText, RenderedPage};
+use page2bit_viewer::cache::{CacheKey, TextCacheKey};
 use page2bit_viewer::selection::moved_index;
+use page2bit_viewer::text_layer::{
+    glyph_at, glyph_containing, selection_rects, selection_text, SearchHit, SelectionPoint,
+    TextLayer, TextSelection,
+};
 use page2bit_viewer::thumbnails::{
     fit_thumbnail_size, reorder_destination, thumbnail_cache_key, THUMBNAIL_CELL_HEIGHT,
     THUMBNAIL_HEIGHT_PX, THUMBNAIL_IMAGE_BOX_HEIGHT, THUMBNAIL_LABEL_HEIGHT,
 };
 use page2bit_viewer::view::{
-    clamp_zoom, current_page_at, effective_rotation, fit_zoom, page_layout, visible_page_range,
-    FitMode, PIXELS_PER_POINT,
+    clamp_zoom, current_page_at, effective_rotation, fit_zoom, glyph_rect_screen, page_layout,
+    screen_to_display, visible_page_range, FitMode, PIXELS_PER_POINT,
 };
 use page2bit_viewer::worker::{
     rerender_allowed, same_file_path, PdfWorker, WorkerCommand, WorkerEvent, WorkerPage,
@@ -30,10 +34,16 @@ use page2bit_viewer::worker::{
 
 use crate::tab::{
     base_sizes_and_rotations, file_title, page_scale_q, thumbnail_worker_page, worker_page_for,
-    DocumentTab,
+    DocumentTab, SearchRun,
 };
 
 const STATUS_BAR_HEIGHT: f32 = 26.0;
+/// Delay before an edited search query starts a new document search.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Left-drag distance (screen points) before a press on a page becomes a text
+/// selection instead of a plain click.
+const TEXT_DRAG_THRESHOLD_PX: f32 = 4.0;
+const SCROLL_MATCH_MARGIN_PX: f32 = 24.0;
 const EMPTY_STATE_ICON_SIZE: f32 = 18.0;
 const INPUT_EXTENSIONS: [&str; 9] = [
     "pdf", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif",
@@ -61,6 +71,15 @@ pub struct Page2BitApp {
     pending_inserts: HashMap<u64, PendingInsert>,
     /// Sequential Insert/Append file queues (one in-flight probe per tab).
     insert_batches: Vec<InsertBatch>,
+    /// In-flight text layer extractions (visible-page loading, search scans
+    /// and export-on-demand): request id -> context.
+    pending_text: HashMap<u64, PendingText>,
+    /// Export requests waiting for the current page's text layer to arrive.
+    pending_text_exports: Vec<PendingTextExport>,
+    /// Active left-drag text selection gesture on the canvas.
+    text_drag: Option<TextDrag>,
+    /// Monotonic search generation; stale worker responses are ignored.
+    next_search_generation: u64,
     /// Unsaved-changes close confirmation modal.
     close_prompt: Option<ClosePrompt>,
     /// Tabs that should close once their in-flight save succeeds.
@@ -106,6 +125,52 @@ struct PendingWrite {
     kind: WriteKind,
 }
 
+/// Why a text layer extraction was requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextRequestPurpose {
+    /// Lazy loading of a text layer for a visible page.
+    Visible,
+    /// Multi-page search scan at `generation`.
+    Search { generation: u64 },
+    /// Full-page text export waiting on the current page's layer.
+    Export,
+}
+
+struct PendingText {
+    tab_id: u64,
+    page_index: usize,
+    key: TextCacheKey,
+    purpose: TextRequestPurpose,
+    /// Tab text epoch at request time; stale responses are ignored.
+    epoch: u64,
+}
+
+struct PendingTextExport {
+    tab_id: u64,
+    key: TextCacheKey,
+    path: PathBuf,
+    /// `Some` exports the snapshot selection, `None` the full page text.
+    selection: Option<TextSelection>,
+}
+
+#[derive(Clone, Debug)]
+struct TextDrag {
+    tab_id: u64,
+    page_index: usize,
+    start_screen: Pos2,
+    anchor: Option<SelectionPoint>,
+    dragging: bool,
+}
+
+enum SearchBarAction {
+    StartSearch(String),
+    Next,
+    Prev,
+    Cancel,
+    Close,
+    ExportText,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CloseTarget {
     Tab(u64),
@@ -148,6 +213,8 @@ enum Action {
         from: usize,
         to: usize,
     },
+    OpenSearch,
+    ExportText,
 }
 
 #[derive(Clone)]
@@ -184,7 +251,12 @@ struct StatusInfo {
 struct CanvasEnv<'a> {
     worker: &'a PdfWorker,
     pending_renders: &'a mut HashMap<u64, u64>,
+    pending_text: &'a mut HashMap<u64, PendingText>,
+    text_drag: &'a mut Option<TextDrag>,
     next_request_id: &'a mut u64,
+    /// False while a modal dialog is open so clicks behind it never change the
+    /// text selection.
+    text_interaction_enabled: bool,
 }
 
 struct SidebarEnv<'a> {
@@ -217,6 +289,10 @@ struct KeyPresses {
     select_all: bool,
     delete_selected: bool,
     clear_selection: bool,
+    find: bool,
+    copy: bool,
+    enter: bool,
+    shift: bool,
 }
 
 impl Page2BitApp {
@@ -239,6 +315,10 @@ impl Page2BitApp {
             pending_writes: HashMap::new(),
             pending_inserts: HashMap::new(),
             insert_batches: Vec::new(),
+            pending_text: HashMap::new(),
+            pending_text_exports: Vec::new(),
+            text_drag: None,
+            next_search_generation: 0,
             close_prompt: None,
             close_after_save: HashSet::new(),
             close_window_after_saves: false,
@@ -293,6 +373,7 @@ impl Page2BitApp {
             return;
         }
         self.active = index;
+        self.text_drag = None;
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.invalidate();
         }
@@ -318,6 +399,17 @@ impl Page2BitApp {
         self.insert_batches.retain(|batch| batch.tab_id != tab_id);
         self.pending_writes
             .retain(|_, pending| pending.tab_id != tab_id);
+        self.pending_text
+            .retain(|_, pending| pending.tab_id != tab_id);
+        self.pending_text_exports
+            .retain(|pending| pending.tab_id != tab_id);
+        if self
+            .text_drag
+            .as_ref()
+            .is_some_and(|drag| drag.tab_id == tab_id)
+        {
+            self.text_drag = None;
+        }
         self.close_after_save.remove(&tab_id);
         if matches!(
             &self.close_prompt,
@@ -445,13 +537,21 @@ impl Page2BitApp {
                 }
             }
             Action::Rotate(delta) => {
+                let mut changed_tab = None;
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     if tab.session.page_count() > 0 {
                         let current = tab.view.current_page;
                         tab.view.view_rotation = (tab.view.view_rotation + delta).rem_euclid(360);
                         tab.page_goto = Some(current);
+                        // Selection and search hits are stored in displayed
+                        // coordinates of the old rotation.
+                        tab.clear_text_interaction(false);
+                        changed_tab = Some(tab.id);
                         tab.invalidate();
                     }
+                }
+                if let Some(tab_id) = changed_tab {
+                    self.clear_text_app_state_for_tab(tab_id);
                 }
             }
             Action::StepPage(delta) => self.step_page(delta),
@@ -484,7 +584,22 @@ impl Page2BitApp {
                 }
             }
             Action::MovePage { from, to } => self.move_selected_page(from, to),
+            Action::OpenSearch => self.open_search_active(ctx),
+            Action::ExportText => self.export_text(),
         }
+    }
+
+    /// Drop app-level text gesture/export state that belongs to `tab_id`.
+    fn clear_text_app_state_for_tab(&mut self, tab_id: u64) {
+        if self
+            .text_drag
+            .as_ref()
+            .is_some_and(|drag| drag.tab_id == tab_id)
+        {
+            self.text_drag = None;
+        }
+        self.pending_text_exports
+            .retain(|export| export.tab_id != tab_id);
     }
 
     fn show_error(&mut self, message: String) {
@@ -513,7 +628,475 @@ impl Page2BitApp {
     fn clear_selection_active(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.selection.clear();
+            tab.text_selection.clear();
+            tab.text_selection_key = None;
+            tab.search_run = SearchRun::default();
+            tab.search.clear();
+            tab.search_open = false;
+            tab.search_focus_requested = false;
+            tab.search_edit_at = None;
         }
+        self.text_drag = None;
+    }
+
+    fn open_search_active(&mut self, ctx: &Context) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if tab.loading_probe.is_none() && tab.session.page_count() > 0 {
+                tab.search_open = true;
+                tab.search_focus_requested = true;
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn close_search_active(&mut self, ctx: &Context) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.search_run = SearchRun::default();
+            tab.search.clear();
+            tab.search_open = false;
+            tab.search_focus_requested = false;
+            tab.search_edit_at = None;
+            tab.text_selection.clear();
+            tab.text_selection_key = None;
+            tab.selection.clear();
+        }
+        self.text_drag = None;
+        ctx.request_repaint();
+    }
+
+    fn cancel_search(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if tab.search_run.active {
+                tab.search_run.cancel();
+                tab.search.matches.clear();
+                tab.search.active = None;
+                tab.search_edit_at = None;
+            }
+        }
+    }
+
+    fn selected_text_for_active(&self) -> Option<String> {
+        let tab = self.tabs.get(self.active)?;
+        active_selection_text(tab)
+    }
+
+    fn copy_selection_to_clipboard(&mut self) {
+        let Some(text) = self.selected_text_for_active() else {
+            return;
+        };
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.clone())) {
+            Ok(()) => {
+                self.notice = Some(format!(
+                    "Скопировано в буфер обмена: {}",
+                    text.chars().count()
+                ))
+            }
+            Err(err) => self.show_error(format!(
+                "Не удалось скопировать текст в буфер обмена:\n{err}"
+            )),
+        }
+    }
+
+    fn apply_search_action(&mut self, action: SearchBarAction, ctx: &Context) {
+        match action {
+            SearchBarAction::StartSearch(query) => self.start_search(query, ctx),
+            SearchBarAction::Next => self.step_search_match(true, ctx),
+            SearchBarAction::Prev => self.step_search_match(false, ctx),
+            SearchBarAction::Cancel => {
+                self.cancel_search();
+                ctx.request_repaint();
+            }
+            SearchBarAction::Close => self.close_search_active(ctx),
+            SearchBarAction::ExportText => self.export_text(),
+        }
+    }
+
+    fn start_search(&mut self, query: String, ctx: &Context) {
+        let query = query.trim().to_string();
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.loading_probe.is_some() || tab.session.page_count() == 0 {
+            return;
+        }
+        tab.search_edit_at = None;
+        tab.search.matches.clear();
+        tab.search.active = None;
+        tab.search.query = query.clone();
+        if query.is_empty() {
+            tab.search_run = SearchRun::default();
+            ctx.request_repaint();
+            return;
+        }
+        self.next_search_generation = self.next_search_generation.wrapping_add(1);
+        let generation = self.next_search_generation;
+        let total_pages = tab.session.page_count();
+        // Overwriting the run cancels the previous search: in-flight responses
+        // carry the old generation and are ignored by the scan loop.
+        tab.search_run = SearchRun::start(query, generation, total_pages);
+        let tab_id = tab.id;
+        self.advance_search(tab_id);
+        ctx.request_repaint();
+    }
+
+    fn apply_search_debounce(&mut self, ctx: &Context) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let Some(changed_at) = tab.search_edit_at else {
+            return;
+        };
+        let elapsed = changed_at.elapsed();
+        if elapsed < SEARCH_DEBOUNCE {
+            ctx.request_repaint_after(SEARCH_DEBOUNCE - elapsed);
+            return;
+        }
+        let query = tab.search.query.trim().to_string();
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.search_edit_at = None;
+        }
+        if query.is_empty() {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.search_run = SearchRun::default();
+                tab.search.clear();
+            }
+            ctx.request_repaint();
+            return;
+        }
+        let needs_start = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.search_run.query != query || tab.search_run.cancelled);
+        if needs_start {
+            self.start_search(query, ctx);
+        }
+    }
+
+    /// Advance the active search run for `tab_id`: accumulate hits from
+    /// already-cached text layers, skip failed pages, request the next missing
+    /// layer from the worker, or finalize the run when every page was seen.
+    fn advance_search(&mut self, tab_id: u64) {
+        loop {
+            let Some(index) = self.find_tab_index(tab_id) else {
+                return;
+            };
+            let mut request: Option<(TextCacheKey, WorkerPage, usize, u64, u64)> = None;
+            let mut finished = false;
+            {
+                let tab = &mut self.tabs[index];
+                let epoch = tab.text_epoch;
+                let run = &mut tab.search_run;
+                if !run.active || run.in_flight.is_some() {
+                    return;
+                }
+                if run.next_page >= run.total_pages {
+                    let query = run.query.clone();
+                    let matches = std::mem::take(&mut run.collected);
+                    run.active = false;
+                    run.in_flight = None;
+                    tab.search.set_results(query, matches);
+                    finished = true;
+                } else {
+                    let page_index = run.next_page;
+                    let Some(page_ref) = tab.session.pages().get(page_index).copied() else {
+                        run.active = false;
+                        return;
+                    };
+                    let effective = effective_rotation(page_ref.rotation, tab.view.view_rotation);
+                    let key = TextCacheKey {
+                        page_id: page_ref.id,
+                        rotation: effective,
+                    };
+                    if let Some(layer) = tab.texts.get(&key) {
+                        let hits = search_page(&layer.text, &run.query, false);
+                        run.collected
+                            .extend(hits.into_iter().map(|bbox| SearchHit { page_index, bbox }));
+                        run.searched_pages += 1;
+                        run.next_page += 1;
+                        continue;
+                    }
+                    if tab.text_failed.contains(&key) {
+                        run.searched_pages += 1;
+                        run.next_page += 1;
+                        continue;
+                    }
+                    let Some(worker_page) = worker_page_for(&tab.session, &tab.view, page_index)
+                    else {
+                        run.searched_pages += 1;
+                        run.next_page += 1;
+                        continue;
+                    };
+                    run.next_page += 1;
+                    request = Some((key, worker_page, page_index, run.generation, epoch));
+                }
+            }
+            if finished {
+                self.navigate_to_tab_search_hit(tab_id);
+                return;
+            }
+            let Some((key, page, page_index, generation, epoch)) = request else {
+                return;
+            };
+            let request_id = self.alloc_request_id();
+            self.worker
+                .send(WorkerCommand::ExtractText { page, request_id });
+            self.pending_text.insert(
+                request_id,
+                PendingText {
+                    tab_id,
+                    page_index,
+                    key,
+                    purpose: TextRequestPurpose::Search { generation },
+                    epoch,
+                },
+            );
+            if let Some(tab) = self.tabs.get_mut(index) {
+                tab.search_run.in_flight = Some(request_id);
+            }
+            return;
+        }
+    }
+
+    /// Scroll `tab_id` to its active search hit (a search may finish while
+    /// another tab is in front).
+    fn navigate_to_tab_search_hit(&mut self, tab_id: u64) {
+        let Some(index) = self.find_tab_index(tab_id) else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        let Some(active) = tab.search.active else {
+            return;
+        };
+        let Some(hit) = tab.search.matches.get(active).cloned() else {
+            return;
+        };
+        navigate_to_hit(tab, &hit);
+    }
+
+    fn step_search_match(&mut self, forward: bool, ctx: &Context) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.search.matches.is_empty() {
+            return;
+        }
+        let next = if forward {
+            tab.search.next()
+        } else {
+            tab.search.prev()
+        };
+        if let Some(index) = next {
+            if let Some(hit) = tab.search.matches.get(index).cloned() {
+                navigate_to_hit(tab, &hit);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn on_text_extracted(
+        &mut self,
+        request_id: u64,
+        _page: WorkerPage,
+        result: Result<PageText, String>,
+    ) {
+        let Some(pending) = self.pending_text.remove(&request_id) else {
+            return;
+        };
+        let Some(index) = self.find_tab_index(pending.tab_id) else {
+            return;
+        };
+        if self.tabs[index].text_epoch != pending.epoch {
+            return;
+        }
+        let mut error_message: Option<String> = None;
+        let mut have_layer = false;
+        match result {
+            Ok(text) => {
+                let page_ref = self.tabs[index]
+                    .session
+                    .pages()
+                    .iter()
+                    .find(|page| page.id == pending.key.page_id)
+                    .copied();
+                if let Some(page_ref) = page_ref {
+                    self.tabs[index]
+                        .texts
+                        .insert(pending.key, TextLayer::new(page_ref, text));
+                    self.tabs[index].text_failed.remove(&pending.key);
+                    have_layer = true;
+                }
+            }
+            Err(message) => {
+                self.tabs[index].text_failed.insert(pending.key);
+                if matches!(
+                    pending.purpose,
+                    TextRequestPurpose::Visible | TextRequestPurpose::Export
+                ) {
+                    error_message = Some(format!(
+                        "Не удалось извлечь текст страницы {}:\n{}",
+                        pending.page_index + 1,
+                        message
+                    ));
+                }
+            }
+        }
+        if let Some(message) = error_message {
+            self.show_error(message);
+        }
+
+        self.finish_pending_text_exports(pending.tab_id, pending.key);
+
+        if let TextRequestPurpose::Search { generation } = pending.purpose {
+            let still_active = self.tabs.get(index).is_some_and(|tab| {
+                tab.search_run.active
+                    && tab.search_run.generation == generation
+                    && tab.search_run.in_flight == Some(request_id)
+            });
+            if still_active {
+                let mut hits = Vec::new();
+                if have_layer {
+                    if let Some(tab) = self.tabs.get(index) {
+                        if let Some(layer) = tab.texts.get(&pending.key) {
+                            hits = search_page(&layer.text, &tab.search_run.query, false)
+                                .into_iter()
+                                .map(|bbox| SearchHit {
+                                    page_index: pending.page_index,
+                                    bbox,
+                                })
+                                .collect();
+                        }
+                    }
+                }
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.search_run.in_flight = None;
+                    tab.search_run.searched_pages += 1;
+                    tab.search_run.collected.extend(hits);
+                }
+                self.advance_search(pending.tab_id);
+            }
+        }
+    }
+
+    fn finish_pending_text_exports(&mut self, tab_id: u64, key: TextCacheKey) {
+        let Some(position) = self
+            .pending_text_exports
+            .iter()
+            .position(|export| export.tab_id == tab_id && export.key == key)
+        else {
+            return;
+        };
+        let export = self.pending_text_exports.remove(position);
+        let text = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.texts.get(&key))
+            .map(|layer| match export.selection {
+                Some(selection) => selection_text(layer, &selection),
+                None => layer.text.text.clone(),
+            });
+        let Some(text) = text else {
+            self.show_error("Не удалось извлечь текст страницы для экспорта".to_string());
+            return;
+        };
+        if text.is_empty() {
+            self.show_error(
+                "Не удалось экспортировать текст: страница не содержит текстового слоя".to_string(),
+            );
+            return;
+        }
+        match write_text_atomic(&export.path, &text) {
+            Ok(()) => self.notice = Some(format!("Текст сохранён: {}", export.path.display())),
+            Err(message) => self.show_error(format!(
+                "Не удалось сохранить текст {}:\n{message}",
+                export.path.display()
+            )),
+        }
+    }
+
+    fn export_text(&mut self) {
+        let index = self.active;
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if tab.loading_probe.is_some() || tab.session.page_count() == 0 {
+            return;
+        }
+        // Selected text wins when a non-empty selection exists.
+        if let Some(text) = active_selection_text(tab) {
+            let Some(path) = ask_text_save_path(tab, true) else {
+                return;
+            };
+            match write_text_atomic(&path, &text) {
+                Ok(()) => self.notice = Some(format!("Текст сохранён: {}", path.display())),
+                Err(message) => self.show_error(format!(
+                    "Не удалось сохранить текст {}:\n{message}",
+                    path.display()
+                )),
+            }
+            return;
+        }
+        let count = tab.session.page_count();
+        let page_index = tab.view.current_page.min(count - 1);
+        let Some(page_ref) = tab.session.pages().get(page_index).copied() else {
+            return;
+        };
+        let effective = effective_rotation(page_ref.rotation, tab.view.view_rotation);
+        let key = TextCacheKey {
+            page_id: page_ref.id,
+            rotation: effective,
+        };
+        if let Some(text) = tab.texts.get(&key).map(|layer| layer.text.text.clone()) {
+            if text.is_empty() {
+                self.notice = Some("На странице нет текстового слоя".to_string());
+                return;
+            }
+            let Some(path) = ask_text_save_path(tab, false) else {
+                return;
+            };
+            match write_text_atomic(&path, &text) {
+                Ok(()) => self.notice = Some(format!("Текст сохранён: {}", path.display())),
+                Err(message) => self.show_error(format!(
+                    "Не удалось сохранить текст {}:\n{message}",
+                    path.display()
+                )),
+            }
+            return;
+        }
+        if tab.text_failed.contains(&key) {
+            self.show_error("Не удалось извлечь текст текущей страницы".to_string());
+            return;
+        }
+        let Some(worker_page) = worker_page_for(&tab.session, &tab.view, page_index) else {
+            return;
+        };
+        let Some(path) = ask_text_save_path(tab, false) else {
+            return;
+        };
+        let tab_id = tab.id;
+        let epoch = tab.text_epoch;
+        let request_id = self.alloc_request_id();
+        self.worker.send(WorkerCommand::ExtractText {
+            page: worker_page,
+            request_id,
+        });
+        self.pending_text.insert(
+            request_id,
+            PendingText {
+                tab_id,
+                page_index,
+                key,
+                purpose: TextRequestPurpose::Export,
+                epoch,
+            },
+        );
+        self.pending_text_exports.push(PendingTextExport {
+            tab_id,
+            key,
+            path,
+            selection: None,
+        });
+        self.notice = Some("Извлечение текста страницы…".to_string());
     }
 
     fn delete_selected(&mut self) {
@@ -548,6 +1131,7 @@ impl Page2BitApp {
                 return Ok(None);
             }
             tab.clear_page_cache(&removed_ids);
+            tab.clear_text_interaction(true);
             let new_count = tab.session.page_count();
             tab.selection.after_delete(new_count);
             let removed_before = indices.iter().filter(|&&index| index < old_current).count();
@@ -566,7 +1150,13 @@ impl Page2BitApp {
             Ok(Some(removed))
         })();
         match outcome {
-            Ok(Some(removed)) => self.notice = Some(format!("Удалено страниц: {removed}")),
+            Ok(Some(removed)) => {
+                let tab_id = self.tabs.get(self.active).map(|tab| tab.id);
+                if let Some(tab_id) = tab_id {
+                    self.clear_text_app_state_for_tab(tab_id);
+                }
+                self.notice = Some(format!("Удалено страниц: {removed}"))
+            }
             Ok(None) => {}
             Err(message) => self.show_error(format!("Не удалось удалить страницы:\n{message}")),
         }
@@ -604,11 +1194,18 @@ impl Page2BitApp {
             // Textures and thumbnails are keyed by page id + rotation: drop the
             // old rotation's entries so they do not linger until LRU eviction.
             tab.clear_page_cache(&rotated_ids);
+            tab.clear_text_interaction(true);
             tab.invalidate();
             Ok(Some(indices.len()))
         })();
         match outcome {
-            Ok(Some(rotated)) => self.notice = Some(format!("Повёрнуто страниц: {rotated}")),
+            Ok(Some(rotated)) => {
+                let tab_id = self.tabs.get(self.active).map(|tab| tab.id);
+                if let Some(tab_id) = tab_id {
+                    self.clear_text_app_state_for_tab(tab_id);
+                }
+                self.notice = Some(format!("Повёрнуто страниц: {rotated}"))
+            }
             Ok(None) => {}
             Err(message) => self.show_error(format!("Не удалось повернуть страницы:\n{message}")),
         }
@@ -654,11 +1251,16 @@ impl Page2BitApp {
                     tab.selection.click(index, true, false);
                 }
             }
+            tab.clear_text_interaction(true);
             tab.invalidate();
             Ok(Some(duplicates.len()))
         })();
         match outcome {
             Ok(Some(duplicated)) => {
+                let tab_id = self.tabs.get(self.active).map(|tab| tab.id);
+                if let Some(tab_id) = tab_id {
+                    self.clear_text_app_state_for_tab(tab_id);
+                }
                 self.notice = Some(format!("Дублировано страниц: {duplicated}"))
             }
             Ok(None) => {}
@@ -706,6 +1308,7 @@ impl Page2BitApp {
                 .map(|(id, _)| *id)
                 .collect();
             tab.clear_page_cache(&stale);
+            tab.clear_text_interaction(true);
             tab.selection.clear();
             let count = tab.session.page_count();
             tab.view.current_page = if count == 0 {
@@ -722,6 +1325,10 @@ impl Page2BitApp {
             true
         })();
         if changed {
+            let tab_id = self.tabs.get(self.active).map(|tab| tab.id);
+            if let Some(tab_id) = tab_id {
+                self.clear_text_app_state_for_tab(tab_id);
+            }
             self.notice = None;
         }
     }
@@ -743,13 +1350,22 @@ impl Page2BitApp {
             }
             tab.session.move_page(from, to).map_err(|err| err.message)?;
             tab.selection.after_move(from, to);
+            tab.clear_text_interaction(true);
             let old_current = tab.view.current_page.min(count - 1);
             tab.view.current_page = moved_index(from, to, old_current);
             tab.invalidate();
             Ok(())
         })();
-        if let Err(message) = outcome {
-            self.show_error(format!("Не удалось переместить страницу:\n{message}"));
+        match outcome {
+            Ok(()) => {
+                let tab_id = self.tabs.get(self.active).map(|tab| tab.id);
+                if let Some(tab_id) = tab_id {
+                    self.clear_text_app_state_for_tab(tab_id);
+                }
+            }
+            Err(message) => {
+                self.show_error(format!("Не удалось переместить страницу:\n{message}"));
+            }
         }
     }
 
@@ -1040,11 +1656,13 @@ impl Page2BitApp {
                         }
                         tab.page_goto = Some(first);
                         tab.view.current_page = first;
+                        tab.clear_text_interaction(true);
                         tab.invalidate();
                         Ok(Some(indices.len()))
                     })();
                     match outcome {
                         Ok(Some(inserted)) => {
+                            self.clear_text_app_state_for_tab(pending.tab_id);
                             self.notice = Some(format!("Добавлено страниц: {inserted}"));
                         }
                         Ok(None) => {}
@@ -1106,6 +1724,7 @@ impl Page2BitApp {
                 let outcome = self.tabs[index].replace_with_saved_source(info, reload.path.clone());
                 match outcome {
                     Ok(()) => {
+                        self.clear_text_app_state_for_tab(reload.tab_id);
                         self.notice = Some(format!("Сохранено: {}", reload.path.display()));
                     }
                     Err(message) => {
@@ -1400,7 +2019,12 @@ impl Page2BitApp {
                     out,
                     result,
                 } => self.on_pdf_written(ctx, request_id, out, result),
-                WorkerEvent::TextExtracted { .. } | WorkerEvent::RegionRendered { .. } => {}
+                WorkerEvent::TextExtracted {
+                    request_id,
+                    page,
+                    result,
+                } => self.on_text_extracted(request_id, page, result),
+                WorkerEvent::RegionRendered { .. } => {}
             }
         }
     }
@@ -1647,6 +2271,10 @@ impl Page2BitApp {
                 select_all: command && i.key_pressed(Key::A) && !i.modifiers.alt,
                 delete_selected: plain && i.key_pressed(Key::Delete),
                 clear_selection: plain && i.key_pressed(Key::Escape),
+                find: command && i.key_pressed(Key::F),
+                copy: command && i.key_pressed(Key::C),
+                enter: plain && i.key_pressed(Key::Enter),
+                shift: i.modifiers.shift,
             }
         });
         if keys.open {
@@ -1705,6 +2333,20 @@ impl Page2BitApp {
         if keys.clear_selection && !egui::DragAndDrop::has_any_payload(ctx) {
             self.clear_selection_active();
         }
+        if keys.find {
+            self.open_search_active(ctx);
+        }
+        if keys.copy {
+            self.copy_selection_to_clipboard();
+        }
+        if keys.enter
+            && self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| tab.search_open && !tab.search.matches.is_empty())
+        {
+            self.step_search_match(!keys.shift, ctx);
+        }
     }
 
     fn toolbar_info(&self) -> Option<ToolbarInfo> {
@@ -1748,10 +2390,13 @@ impl Page2BitApp {
             || !self.pending_writes.is_empty()
             || !self.pending_inserts.is_empty()
             || !self.insert_batches.is_empty()
-            || self
-                .tabs
-                .iter()
-                .any(|tab| tab.loading_probe.is_some() || !tab.pending.is_empty())
+            || !self.pending_text.is_empty()
+            || self.tabs.iter().any(|tab| {
+                tab.loading_probe.is_some()
+                    || !tab.pending.is_empty()
+                    || tab.search_run.active
+                    || tab.search_edit_at.is_some()
+            })
     }
 
     fn show_error_dialog(&mut self, ctx: &Context) {
@@ -1893,6 +2538,23 @@ impl Page2BitApp {
             self.apply_action(action, &ctx);
         }
 
+        // Search bar panel above the canvas while open for the active tab.
+        let mut search_actions: Vec<SearchBarAction> = Vec::new();
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.search_open)
+        {
+            let tab = &mut self.tabs[self.active];
+            egui::Panel::top("page2bit-search").show(ui, |ui| {
+                render_search_bar(ui, tab, &mut search_actions);
+            });
+        }
+        for action in search_actions {
+            self.apply_search_action(action, &ctx);
+        }
+        self.apply_search_debounce(&ctx);
+
         // Left thumbnail sidebar for the active tab.
         let mut dropped_consumed = false;
         let sidebar_actions = {
@@ -1945,7 +2607,10 @@ impl Page2BitApp {
         let tabs = &mut self.tabs;
         let worker = &self.worker;
         let pending_renders = &mut self.pending_renders;
+        let pending_text = &mut self.pending_text;
+        let text_drag = &mut self.text_drag;
         let next_request_id = &mut self.next_request_id;
+        let text_interaction_enabled = self.error_dialog.is_none() && self.close_prompt.is_none();
         let last_error = self.last_error.clone();
         let notice = self.notice.clone();
 
@@ -1981,7 +2646,10 @@ impl Page2BitApp {
                             let mut env = CanvasEnv {
                                 worker,
                                 pending_renders: &mut *pending_renders,
+                                pending_text: &mut *pending_text,
+                                text_drag: &mut *text_drag,
                                 next_request_id: &mut *next_request_id,
+                                text_interaction_enabled,
                             };
                             show_tab_canvas(&mut canvas_ui, tab, canvas_rect.size(), &mut env);
                         }
@@ -2244,6 +2912,24 @@ fn render_toolbar(ui: &mut Ui, info: Option<&ToolbarInfo>, actions: &mut Vec<Act
                 ui.separator();
             }
         }
+
+        if ui
+            .add_enabled(has_doc, Button::new("Найти"))
+            .on_hover_text("Поиск по тексту документа (Ctrl+F)")
+            .on_disabled_hover_text("Нет страниц для поиска")
+            .clicked()
+        {
+            actions.push(Action::OpenSearch);
+        }
+        if ui
+            .add_enabled(has_doc, Button::new("Экспортировать текст…"))
+            .on_hover_text("Сохранить выделенный или весь текст страницы в .txt/.md")
+            .on_disabled_hover_text("Нет страниц для экспорта текста")
+            .clicked()
+        {
+            actions.push(Action::ExportText);
+        }
+        ui.separator();
 
         if ui
             .button("Тема")
@@ -2608,7 +3294,15 @@ fn show_tab_canvas(ui: &mut Ui, tab: &mut DocumentTab, available: Vec2, env: &mu
         pending,
         failed,
         page_goto,
+        scroll_to_y,
         layout: stored_layout,
+        viewport_height,
+        texts,
+        text_failed,
+        text_epoch,
+        text_selection,
+        text_selection_key,
+        search,
         ..
     } = tab;
     let page_count = session.page_count();
@@ -2642,9 +3336,13 @@ fn show_tab_canvas(ui: &mut Ui, tab: &mut DocumentTab, available: Vec2, env: &mu
     }
     let zoom = view.zoom;
     let layout = page_layout(&bases, &rotations, zoom, content_width);
+    *viewport_height = available_h;
     let mut scroll_to: Option<f32> = None;
     let mut goto_target: Option<usize> = None;
-    if let Some(target) = page_goto.take() {
+    if let Some(y) = scroll_to_y.take() {
+        scroll_to = Some(y.max(0.0));
+        goto_target = Some(view.current_page.min(page_count - 1));
+    } else if let Some(target) = page_goto.take() {
         if target < layout.origins.len() {
             scroll_to = Some((layout.origins[target].y - 8.0).max(0.0));
             goto_target = Some(target);
@@ -2663,11 +3361,11 @@ fn show_tab_canvas(ui: &mut Ui, tab: &mut DocumentTab, available: Vec2, env: &mu
     }
     let output = scroll_area.show_viewport(ui, |ui, viewport| {
         let scroll_y = viewport.min.y;
-        let viewport_height = viewport.height().max(1.0);
-        let range = visible_page_range(&layout, scroll_y, viewport_height);
+        let viewport_height_px = viewport.height().max(1.0);
+        let range = visible_page_range(&layout, scroll_y, viewport_height_px);
         view.scroll_y = scroll_y;
-        view.current_page = current_page_at(&layout, scroll_y, viewport_height);
-        let canvas_height = layout.total_height.max(viewport_height);
+        view.current_page = current_page_at(&layout, scroll_y, viewport_height_px);
+        let canvas_height = layout.total_height.max(viewport_height_px);
         let (response, painter) =
             ui.allocate_painter(egui::vec2(content_width, canvas_height), Sense::hover());
         let origin = response.rect.min;
@@ -2688,7 +3386,7 @@ fn show_tab_canvas(ui: &mut Ui, tab: &mut DocumentTab, available: Vec2, env: &mu
             Color32::from_rgb(90, 92, 98)
         };
         painter.rect_filled(response.rect, 0.0, canvas_bg);
-        for index in range {
+        for index in range.clone() {
             let Some(page_ref) = session.pages().get(index).copied() else {
                 continue;
             };
@@ -2711,9 +3409,7 @@ fn show_tab_canvas(ui: &mut Ui, tab: &mut DocumentTab, available: Vec2, env: &mu
                     Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
-                continue;
-            }
-            if failed.contains(&key) {
+            } else if failed.contains(&key) {
                 painter.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
@@ -2721,30 +3417,242 @@ fn show_tab_canvas(ui: &mut Ui, tab: &mut DocumentTab, available: Vec2, env: &mu
                     FontId::proportional(16.0),
                     Color32::from_rgb(190, 70, 70),
                 );
-                continue;
+            } else {
+                let already_pending = pending.values().any(|(pending_key, _)| pending_key == &key);
+                if !already_pending {
+                    if let Some(worker_page) = worker_page_for(session, view, index) {
+                        *env.next_request_id = env.next_request_id.wrapping_add(1);
+                        let request_id = *env.next_request_id;
+                        pending.insert(request_id, (key, index));
+                        env.pending_renders.insert(request_id, *tab_id);
+                        env.worker.send(WorkerCommand::RenderPage {
+                            page: worker_page,
+                            scale,
+                            generation: *generation,
+                            request_id,
+                        });
+                    }
+                }
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Загрузка…",
+                    FontId::proportional(16.0),
+                    hint_color,
+                );
             }
-            let already_pending = pending.values().any(|(pending_key, _)| pending_key == &key);
-            if !already_pending {
-                if let Some(worker_page) = worker_page_for(session, view, index) {
-                    *env.next_request_id = env.next_request_id.wrapping_add(1);
-                    let request_id = *env.next_request_id;
-                    pending.insert(request_id, (key, index));
-                    env.pending_renders.insert(request_id, *tab_id);
-                    env.worker.send(WorkerCommand::RenderPage {
-                        page: worker_page,
-                        scale,
-                        generation: *generation,
-                        request_id,
-                    });
+
+            // Lazily extract the text layer of every visible page once per
+            // page id + effective rotation.
+            let text_key = TextCacheKey {
+                page_id: page_ref.id,
+                rotation: effective,
+            };
+            if !texts.contains(&text_key) && !text_failed.contains(&text_key) {
+                let already_pending = env.pending_text.values().any(|pending_text| {
+                    pending_text.tab_id == *tab_id && pending_text.key == text_key
+                });
+                if !already_pending {
+                    if let Some(worker_page) = worker_page_for(session, view, index) {
+                        *env.next_request_id = env.next_request_id.wrapping_add(1);
+                        let request_id = *env.next_request_id;
+                        env.pending_text.insert(
+                            request_id,
+                            PendingText {
+                                tab_id: *tab_id,
+                                page_index: index,
+                                key: text_key,
+                                purpose: TextRequestPurpose::Visible,
+                                epoch: *text_epoch,
+                            },
+                        );
+                        env.worker.send(WorkerCommand::ExtractText {
+                            page: worker_page,
+                            request_id,
+                        });
+                    }
                 }
             }
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "Загрузка…",
-                FontId::proportional(16.0),
-                hint_color,
+        }
+
+        // Text selection interaction: a left press arms a drag; moving past
+        // the threshold turns it into a glyph-range selection on that page.
+        let allow_text_interaction = env.text_interaction_enabled;
+        if let Some(pointer) = ui
+            .input(|i| i.pointer.latest_pos())
+            .filter(|_| allow_text_interaction)
+        {
+            let contains_pointer = response.rect.contains(pointer);
+            let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            let primary_released = ui.input(|i| i.pointer.primary_released());
+            let page_at = |position: Pos2| -> Option<usize> {
+                (0..page_count).find(|&index| {
+                    if layout.origins.len() <= index || layout.sizes_px.len() <= index {
+                        return false;
+                    }
+                    let rect = Rect::from_min_size(
+                        origin + egui::vec2(layout.origins[index].x, layout.origins[index].y),
+                        egui::vec2(layout.sizes_px[index][0], layout.sizes_px[index][1]),
+                    );
+                    rect.contains(position)
+                })
+            };
+            let page_screen_origin = |index: usize| -> Pos2 {
+                origin + egui::vec2(layout.origins[index].x, layout.origins[index].y)
+            };
+            let layer_key_for = |index: usize| -> Option<TextCacheKey> {
+                let page_ref = session.pages().get(index).copied()?;
+                Some(TextCacheKey {
+                    page_id: page_ref.id,
+                    rotation: effective_rotation(page_ref.rotation, view.view_rotation),
+                })
+            };
+
+            if primary_pressed && contains_pointer {
+                // A new press always clears the previous selection; a plain
+                // click re-selects the glyph under the pointer on release.
+                text_selection.clear();
+                *text_selection_key = None;
+                if let Some(page_index) = page_at(pointer) {
+                    *env.text_drag = Some(TextDrag {
+                        tab_id: *tab_id,
+                        page_index,
+                        start_screen: pointer,
+                        anchor: None,
+                        dragging: false,
+                    });
+                } else {
+                    *env.text_drag = None;
+                }
+            }
+
+            let is_our_drag = env
+                .text_drag
+                .as_ref()
+                .is_some_and(|drag| drag.tab_id == *tab_id);
+            if is_our_drag && primary_down {
+                if let Some(drag) = env.text_drag.as_mut() {
+                    let page_index = drag.page_index;
+                    let moved = (pointer - drag.start_screen).length() > TEXT_DRAG_THRESHOLD_PX;
+                    if page_index < page_count && (drag.dragging || moved) {
+                        if let Some(text_key) = layer_key_for(page_index) {
+                            if let Some(layer) = texts.get(&text_key) {
+                                let page_origin_screen = page_screen_origin(page_index);
+                                if drag.anchor.is_none() {
+                                    if let Some(anchor) = glyph_at(
+                                        layer,
+                                        screen_to_display(
+                                            page_origin_screen,
+                                            zoom,
+                                            drag.start_screen,
+                                        ),
+                                    ) {
+                                        drag.anchor = Some(anchor);
+                                        drag.dragging = true;
+                                        *text_selection_key = Some(text_key);
+                                        text_selection.anchor = Some(anchor);
+                                        text_selection.focus = Some(anchor);
+                                    }
+                                }
+                                if drag.dragging && text_selection.anchor.is_some() {
+                                    if let Some(focus) = glyph_at(
+                                        layer,
+                                        screen_to_display(page_origin_screen, zoom, pointer),
+                                    ) {
+                                        text_selection.focus = Some(focus);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if is_our_drag && (primary_released || !primary_down) {
+                if let Some(drag) = env.text_drag.take() {
+                    if !drag.dragging && drag.tab_id == *tab_id {
+                        // Plain click: select the glyph containing the click,
+                        // otherwise the selection stays cleared.
+                        let page_index = drag.page_index;
+                        if page_index < page_count {
+                            if let Some(text_key) = layer_key_for(page_index) {
+                                let hit = texts.get(&text_key).and_then(|layer| {
+                                    let point = screen_to_display(
+                                        page_screen_origin(page_index),
+                                        zoom,
+                                        pointer,
+                                    );
+                                    glyph_containing(layer, point)
+                                });
+                                if let Some(point) = hit {
+                                    *text_selection_key = Some(text_key);
+                                    text_selection.anchor = Some(point);
+                                    text_selection.focus = Some(point);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Highlights above the page textures: search matches first, then the
+        // active selection so it stays visible over a match.
+        for index in range {
+            let Some(page_ref) = session.pages().get(index).copied() else {
+                continue;
+            };
+            let page_rect = Rect::from_min_size(
+                origin + egui::vec2(layout.origins[index].x, layout.origins[index].y),
+                egui::vec2(layout.sizes_px[index][0], layout.sizes_px[index][1]),
             );
+            let page_origin_screen = page_rect.min;
+            let effective = effective_rotation(page_ref.rotation, view.view_rotation);
+            let text_key = TextCacheKey {
+                page_id: page_ref.id,
+                rotation: effective,
+            };
+
+            for (hit_index, hit) in search.matches.iter().enumerate() {
+                if hit.page_index != index {
+                    continue;
+                }
+                let hit_rect = glyph_rect_screen(page_origin_screen, zoom, hit.bbox);
+                if !hit_rect.is_positive() {
+                    continue;
+                }
+                let active = search.active == Some(hit_index);
+                let color = if active {
+                    Color32::from_rgba_unmultiplied(255, 132, 32, 135)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 212, 64, 115)
+                };
+                painter.rect_filled(hit_rect.expand(1.0), 1.0, color);
+                if active {
+                    painter.rect_stroke(
+                        hit_rect.expand(1.0),
+                        1.0,
+                        Stroke::new(1.5, Color32::from_rgb(220, 90, 10)),
+                        StrokeKind::Outside,
+                    );
+                }
+            }
+
+            if *text_selection_key == Some(text_key) && text_selection.is_active() {
+                if let Some(layer) = texts.get(&text_key) {
+                    for bbox in selection_rects(layer, text_selection) {
+                        let rect = glyph_rect_screen(page_origin_screen, zoom, bbox);
+                        if rect.is_positive() {
+                            painter.rect_filled(
+                                rect,
+                                1.0,
+                                Color32::from_rgba_unmultiplied(70, 130, 235, 95),
+                            );
+                        }
+                    }
+                }
+            }
         }
     });
     let actual_offset = output.state.clamped_offset().y;
@@ -2752,6 +3660,228 @@ fn show_tab_canvas(ui: &mut Ui, tab: &mut DocumentTab, available: Vec2, env: &mu
     view.current_page =
         goto_target.unwrap_or_else(|| current_page_at(&layout, actual_offset, available_h));
     *stored_layout = layout;
+}
+
+fn render_search_bar(ui: &mut Ui, tab: &mut DocumentTab, actions: &mut Vec<SearchBarAction>) {
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label("Поиск:");
+        let focus_requested = std::mem::take(&mut tab.search_focus_requested);
+        let response = ui.add(
+            TextEdit::singleline(&mut tab.search.query)
+                .id_salt(("page2bit-search-input", tab.id))
+                .hint_text("Текст для поиска…")
+                .desired_width(260.0),
+        );
+        if focus_requested {
+            response.request_focus();
+        }
+        if response.changed() {
+            tab.search_edit_at = Some(Instant::now());
+        }
+        let (enter, escape, shift) = ui.input(|i| {
+            (
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Escape),
+                i.modifiers.shift,
+            )
+        });
+        if escape && response.has_focus() {
+            actions.push(SearchBarAction::Close);
+        } else if enter && response.has_focus() {
+            let query = tab.search.query.trim().to_string();
+            if !query.is_empty() && !tab.search_run.active {
+                if tab.search_run.query != query || tab.search_run.cancelled {
+                    actions.push(SearchBarAction::StartSearch(query));
+                } else if shift {
+                    actions.push(SearchBarAction::Prev);
+                } else {
+                    actions.push(SearchBarAction::Next);
+                }
+                response.request_focus();
+            }
+        }
+        if tab.search_run.active {
+            ui.spinner();
+            ui.label(format!(
+                "Поиск… {}/{}",
+                tab.search_run.searched_pages, tab.search_run.total_pages
+            ));
+            if ui
+                .button("Отмена")
+                .on_hover_text("Остановить поиск (Esc)")
+                .clicked()
+            {
+                actions.push(SearchBarAction::Cancel);
+            }
+        } else {
+            let query = tab.search.query.trim();
+            if tab.search_run.cancelled && tab.search_run.query == query {
+                ui.label("поиск отменён");
+            } else if !query.is_empty() && tab.search_run.query == query {
+                let matches = tab.search.matches.len();
+                if matches == 0 {
+                    ui.label("нет совпадений");
+                } else {
+                    let current = tab
+                        .search
+                        .active
+                        .map(|index| index.min(matches - 1) + 1)
+                        .unwrap_or(1);
+                    ui.label(format!("{current}/{matches}"));
+                }
+            }
+        }
+        let can_navigate = !tab.search_run.active && !tab.search.matches.is_empty();
+        if ui
+            .add_enabled(can_navigate, Button::new("<"))
+            .on_hover_text("Предыдущее совпадение (Shift+Enter)")
+            .clicked()
+        {
+            actions.push(SearchBarAction::Prev);
+        }
+        if ui
+            .add_enabled(can_navigate, Button::new(">"))
+            .on_hover_text("Следующее совпадение (Enter)")
+            .clicked()
+        {
+            actions.push(SearchBarAction::Next);
+        }
+        if ui
+            .button("Экспортировать текст…")
+            .on_hover_text("Сохранить выделенный или весь текст страницы в .txt/.md")
+            .clicked()
+        {
+            actions.push(SearchBarAction::ExportText);
+        }
+        if ui
+            .button("Закрыть")
+            .on_hover_text("Закрыть поиск и снять выделение (Esc)")
+            .clicked()
+        {
+            actions.push(SearchBarAction::Close);
+        }
+    });
+    ui.add_space(2.0);
+}
+
+/// Selected text of `tab` using the cached layer it refers to, if non-empty.
+fn active_selection_text(tab: &DocumentTab) -> Option<String> {
+    let key = tab.text_selection_key?;
+    if !tab.text_selection.is_active() {
+        return None;
+    }
+    let layer = tab.texts.get(&key)?;
+    let text = selection_text(layer, &tab.text_selection);
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Scroll `tab` so the search match is visible (or fall back to page-level
+/// scrolling when no layout is available yet).
+fn navigate_to_hit(tab: &mut DocumentTab, hit: &SearchHit) {
+    let count = tab.session.page_count();
+    if hit.page_index >= count {
+        return;
+    }
+    tab.view.current_page = hit.page_index;
+    let zoom = tab.view.zoom;
+    let layout = &tab.layout;
+    let have_layout = zoom.is_finite()
+        && zoom > 0.0
+        && layout.origins.len() == count
+        && layout.sizes_px.len() == count;
+    if !have_layout {
+        tab.page_goto = Some(hit.page_index);
+        tab.scroll_to_y = None;
+        return;
+    }
+    let page_origin = layout.origins[hit.page_index];
+    let rect = glyph_rect_screen(page_origin, zoom, hit.bbox);
+    if !rect.is_positive() {
+        tab.page_goto = Some(hit.page_index);
+        tab.scroll_to_y = None;
+        return;
+    }
+    let view_h = tab.viewport_height.max(1.0);
+    let margin = SCROLL_MATCH_MARGIN_PX.min(view_h * 0.25);
+    let visible_top = tab.view.scroll_y + margin;
+    let visible_bottom = tab.view.scroll_y + view_h - margin;
+    if rect.min.y < visible_top || rect.max.y > visible_bottom {
+        let max_scroll = (layout.total_height - view_h).max(0.0);
+        let target = (rect.center().y - view_h * 0.5).clamp(0.0, max_scroll);
+        tab.scroll_to_y = Some(target);
+        tab.page_goto = None;
+    } else {
+        tab.scroll_to_y = None;
+        tab.page_goto = None;
+    }
+}
+
+fn text_export_base_name(tab: &DocumentTab) -> String {
+    tab.path
+        .as_ref()
+        .and_then(|path| path.file_stem())
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| {
+            if tab.title.is_empty() {
+                "документ".to_string()
+            } else {
+                tab.title.clone()
+            }
+        })
+}
+
+fn default_text_name(tab: &DocumentTab, selection: bool) -> String {
+    let base = text_export_base_name(tab);
+    if selection {
+        format!("{base}-выделение.txt")
+    } else {
+        format!("{base}-стр{}.txt", tab.view.current_page + 1)
+    }
+}
+
+fn ask_text_save_path(tab: &DocumentTab, selection: bool) -> Option<PathBuf> {
+    let mut path = rfd::FileDialog::new()
+        .set_title("Экспортировать текст")
+        .add_filter("Текст", &["txt"])
+        .add_filter("Markdown", &["md"])
+        .set_file_name(default_text_name(tab, selection))
+        .save_file()?;
+    if path.extension().is_none() {
+        path.set_extension("txt");
+    }
+    Some(path)
+}
+
+/// Write `text` to `path` via a temporary file in the same directory and a
+/// rename, so a failed write never truncates an existing target.
+fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("некорректный путь: {}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp_path = parent.join(format!(
+        ".{}.{}.tmp",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
+    let result = std::fs::write(&temp_path, text.as_bytes())
+        .and_then(|()| std::fs::rename(&temp_path, path));
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(err.to_string())
+        }
+    }
 }
 
 fn ask_save_path(title: &str, default_name: &str) -> Option<PathBuf> {
@@ -3968,5 +5098,331 @@ mod tests {
         assert!(is_pdf_path(Path::new("a.PDF")));
         assert!(!is_pdf_path(Path::new("a.png")));
         assert!(!is_pdf_path(Path::new("a")));
+    }
+
+    #[test]
+    fn text_layer_loads_search_navigates_exports_and_rotation_clears_overlay() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !page2bit_core::pdfium::pdfium_available() {
+            eprintln!("skipping text layer app test: PDFium library not available");
+            return;
+        }
+        let sample =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../samples/quarterly-review.pdf");
+        assert!(sample.is_file(), "sample PDF missing: {}", sample.display());
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![sample]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.tabs.first().is_some_and(|tab| {
+                    tab.loading_probe.is_none()
+                        && !tab.textures.is_empty()
+                        && !tab.texts.is_empty()
+                        && app.pending_text.is_empty()
+                })
+            }),
+            "text layer did not load: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none());
+
+        let tab_id = app.tabs[0].id;
+        let page_ref = app.tabs[0].session.pages()[0];
+        let key = TextCacheKey {
+            page_id: page_ref.id,
+            rotation: page_ref.rotation.rem_euclid(360),
+        };
+        let layer = app.tabs[0]
+            .texts
+            .get(&key)
+            .expect("page 0 text layer")
+            .clone();
+        assert!(!layer.text.glyphs.is_empty());
+        assert!(!layer.text.text.is_empty());
+        assert_eq!(layer.page_ref.id, page_ref.id);
+
+        // Pick a real word from page 0 for the search query.
+        let word = layer
+            .text
+            .text
+            .split(|c: char| !c.is_alphanumeric())
+            .find(|word| word.chars().count() >= 4)
+            .expect("sample page should contain a word")
+            .to_string();
+
+        // Selection text: glyphs 0..=2 of the first line.
+        let first_line = layer.text.glyphs[0].line;
+        let line_len = layer
+            .text
+            .glyphs
+            .iter()
+            .filter(|glyph| glyph.line == first_line)
+            .count();
+        let last_glyph = (line_len - 1).min(2);
+        let selection = TextSelection {
+            anchor: Some(SelectionPoint {
+                line: first_line,
+                glyph: 0,
+            }),
+            focus: Some(SelectionPoint {
+                line: first_line,
+                glyph: last_glyph,
+            }),
+        };
+        let expected = selection_text(&layer, &selection);
+        assert!(!expected.is_empty());
+        app.tabs[0].text_selection = selection;
+        app.tabs[0].text_selection_key = Some(key);
+        assert_eq!(app.selected_text_for_active(), Some(expected.clone()));
+
+        // Empty selection has no copyable text.
+        app.tabs[0].text_selection.clear();
+        assert_eq!(app.selected_text_for_active(), None);
+
+        // Full-page export from a cached layer writes the layer text.
+        let full_out = temp.path().join("full.txt");
+        app.pending_text_exports.push(PendingTextExport {
+            tab_id,
+            key,
+            path: full_out.clone(),
+            selection: None,
+        });
+        app.finish_pending_text_exports(tab_id, key);
+        assert_eq!(std::fs::read_to_string(&full_out).unwrap(), layer.text.text);
+
+        // Selection export writes only the selected glyphs.
+        let sel_out = temp.path().join("selection.txt");
+        app.pending_text_exports.push(PendingTextExport {
+            tab_id,
+            key,
+            path: sel_out.clone(),
+            selection: Some(selection),
+        });
+        app.finish_pending_text_exports(tab_id, key);
+        assert_eq!(std::fs::read_to_string(&sel_out).unwrap(), expected);
+
+        // Search runs through the worker across all pages and navigates to
+        // the first hit.
+        app.open_search_active(&ctx);
+        assert!(app.tabs[0].search_open);
+        app.start_search(word.clone(), &ctx);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.tabs.first().is_some_and(|tab| {
+                    !tab.search_run.active
+                        && tab.search_run.query == word
+                        && !tab.search.matches.is_empty()
+                })
+            }),
+            "search did not finish: run={:?} error={:?}",
+            app.tabs[0].search_run,
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none());
+        {
+            let tab = &app.tabs[0];
+            assert_eq!(tab.search.query, word);
+            assert_eq!(tab.search.active, Some(0));
+            assert!(tab
+                .search
+                .matches
+                .iter()
+                .all(|hit| hit.page_index < 3 && hit.bbox.iter().all(|v| v.is_finite())));
+            assert!(tab.search.matches.iter().any(|hit| hit.page_index == 0));
+            assert_eq!(tab.view.current_page, tab.search.matches[0].page_index);
+        }
+        let total = app.tabs[0].search.matches.len();
+        app.step_search_match(true, &ctx);
+        assert_eq!(app.tabs[0].search.active, Some(1 % total));
+        assert_eq!(
+            app.tabs[0].view.current_page,
+            app.tabs[0].search.matches[1 % total].page_index
+        );
+        app.step_search_match(false, &ctx);
+        assert_eq!(app.tabs[0].search.active, Some(0));
+        frame(&mut app, &ctx);
+
+        // Rotating the view drops overlays whose coordinates belong to the
+        // old rotation and lazily extracts the layer for the new rotation.
+        app.apply_action(Action::Rotate(90), &ctx);
+        assert_eq!(app.tabs[0].view.view_rotation, 90);
+        assert!(app.tabs[0].search.matches.is_empty());
+        assert!(!app.tabs[0].text_selection.is_active());
+        assert!(app.tabs[0].text_selection_key.is_none());
+        let rotated_key = TextCacheKey {
+            page_id: page_ref.id,
+            rotation: (page_ref.rotation + 90).rem_euclid(360),
+        };
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.tabs.first().is_some_and(|tab| {
+                    tab.texts.get(&rotated_key).is_some() && app.pending_text.is_empty()
+                })
+            }),
+            "rotated text layer did not load: error={:?}",
+            app.error_dialog
+        );
+        {
+            let rotated_layer = app.tabs[0].texts.get(&rotated_key).unwrap();
+            assert!(!rotated_layer.text.glyphs.is_empty());
+            let base = app.tabs[0].session.sources()[0].info.page_sizes_pt[0];
+            let displayed = page2bit_viewer::view::displayed_size_pt(base, rotated_key.rotation);
+            for glyph in &rotated_layer.text.glyphs {
+                assert!(glyph.bbox.iter().all(|v| v.is_finite()));
+                assert!(
+                    glyph.bbox[0] >= -2.0
+                        && glyph.bbox[1] >= -2.0
+                        && glyph.bbox[2] <= displayed[0] + 2.0
+                        && glyph.bbox[3] <= displayed[1] + 2.0,
+                    "rotated glyph {:?} outside displayed page {displayed:?}",
+                    glyph
+                );
+            }
+        }
+        app.start_search(word.clone(), &ctx);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.tabs.first().is_some_and(|tab| {
+                    !tab.search_run.active
+                        && tab.search_run.query == word
+                        && !tab.search.matches.is_empty()
+                })
+            }),
+            "rotated search did not finish: error={:?}",
+            app.error_dialog
+        );
+        app.apply_action(Action::Rotate(-90), &ctx);
+        assert_eq!(app.tabs[0].view.view_rotation, 0);
+        assert!(app.tabs[0].search.matches.is_empty());
+
+        // Deleting a page clears text overlays and search for the session.
+        app.start_search(word, &ctx);
+        assert!(pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+            app.tabs.first().is_some_and(|tab| !tab.search_run.active)
+        }));
+        app.tabs[0].selection.click(0, false, false);
+        app.delete_selected();
+        assert!(app.tabs[0].search.matches.is_empty());
+        assert_eq!(app.tabs[0].search.query, "");
+        assert!(!app.tabs[0].search_open);
+        assert!(app.pending_text_exports.is_empty());
+    }
+
+    #[test]
+    fn image_page_text_layer_search_hotkeys_debounce_and_atomic_write() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let png_path = temp.path().join("scan.png");
+        png(&png_path, 64, 48, [30, 90, 200, 255]);
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![png_path]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs.first().is_some_and(|tab| {
+                    tab.loading_probe.is_none()
+                        && !tab.textures.is_empty()
+                        && !tab.texts.is_empty()
+                        && app.pending_text.is_empty()
+                })
+            }),
+            "image text layer did not load: error={:?}",
+            app.error_dialog
+        );
+        let page_ref = app.tabs[0].session.pages()[0];
+        let key = TextCacheKey {
+            page_id: page_ref.id,
+            rotation: 0,
+        };
+        {
+            let layer = app.tabs[0].texts.get(&key).unwrap();
+            assert!(layer.text.glyphs.is_empty());
+            assert_eq!(layer.text.text, "");
+        }
+        assert_eq!(app.selected_text_for_active(), None);
+
+        // Ctrl+F opens and focuses the search bar; a text-less page completes
+        // the search with zero matches and no error.
+        let command = egui::Modifiers {
+            command: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        key_frame(&mut app, &ctx, Key::F, command);
+        assert!(app.tabs[0].search_open);
+        // The focus request is consumed by the search input in the same frame.
+        assert!(!app.tabs[0].search_focus_requested);
+        assert!(ctx.memory(|memory| memory.focused().is_some()));
+
+        // Esc while the search input is focused closes the bar too.
+        key_frame(&mut app, &ctx, Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.tabs[0].search_open);
+        // Reopen for the remaining checks.
+        key_frame(&mut app, &ctx, Key::F, command);
+        assert!(app.tabs[0].search_open);
+        app.start_search("hello".to_string(), &ctx);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| !tab.search_run.active && tab.search_run.query == "hello")
+            }),
+            "image search did not finish"
+        );
+        assert!(app.tabs[0].search.matches.is_empty());
+        assert_eq!(app.tabs[0].search.active, None);
+        assert_eq!(app.tabs[0].search.query, "hello");
+        assert!(!app.tabs[0].search_run.cancelled);
+        assert!(app.error_dialog.is_none());
+        frame(&mut app, &ctx);
+
+        // A superseded query cancels the old results and ignores stale hits.
+        app.tabs[0].search.query = "no such text".to_string();
+        app.tabs[0].search_edit_at = Some(Instant::now() - Duration::from_secs(1));
+        app.apply_search_debounce(&ctx);
+        assert_eq!(app.tabs[0].search_run.query, "no such text");
+        assert!(pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+            !app.tabs[0].search_run.active
+        }));
+        assert!(app.tabs[0].search.matches.is_empty());
+
+        // Esc closes the search bar and clears selection/search.
+        app.tabs[0].text_selection = TextSelection {
+            anchor: Some(SelectionPoint { line: 0, glyph: 0 }),
+            focus: Some(SelectionPoint { line: 0, glyph: 0 }),
+        };
+        app.tabs[0].text_selection_key = Some(key);
+        ctx.memory_mut(|memory| memory.stop_text_input());
+        key_frame(&mut app, &ctx, Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.tabs[0].search_open);
+        assert_eq!(app.tabs[0].search.query, "");
+        assert!(app.tabs[0].search.matches.is_empty());
+        assert!(!app.tabs[0].text_selection.is_active());
+        assert!(app.tabs[0].text_selection_key.is_none());
+
+        // Atomic text file writing replaces existing content and leaves a
+        // failing target untouched without temp leftovers.
+        let out = temp.path().join("export.md");
+        write_text_atomic(&out, "first\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "first\n");
+        write_text_atomic(&out, "second ✓").unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "second ✓");
+        let dir_target = temp.path().join("target-dir");
+        std::fs::create_dir(&dir_target).unwrap();
+        let before: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(write_text_atomic(&dir_target, "nope").is_err());
+        let after: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(before.len(), after.len());
+        assert!(dir_target.is_dir());
     }
 }

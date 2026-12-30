@@ -14,6 +14,7 @@ name = "page2bit"
 path = "src/main.rs"
 
 [dependencies]
+arboard = "3.7"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
 egui = "0.38"
 page2bit-core = { path = "../page2bit-core" }

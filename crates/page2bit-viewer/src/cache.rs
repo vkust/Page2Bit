@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 use page2bit_core::page_set::PageId;
 
+use crate::text_layer::TextLayer;
+
 /// Default cache budget: 256 MiB.
 pub const DEFAULT_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
@@ -21,6 +23,60 @@ pub enum CacheKey {
         page_id: PageId,
         rotation: i32,
     },
+}
+
+/// Key for a cached page text layer: a page's glyph coordinates depend on the
+/// effective rotation it was extracted with, so rotation is part of the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextCacheKey {
+    pub page_id: PageId,
+    pub rotation: i32,
+}
+
+/// Text layers extracted by the worker, keyed by page id and effective
+/// rotation. Unlike the texture cache there is no byte budget: page text is
+/// small and stays valid for the lifetime of the page reference.
+#[derive(Default)]
+pub struct TextLayerCache {
+    entries: HashMap<TextCacheKey, TextLayer>,
+}
+
+impl TextLayerCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &TextCacheKey) -> Option<&TextLayer> {
+        self.entries.get(key)
+    }
+
+    pub fn contains(&self, key: &TextCacheKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn insert(&mut self, key: TextCacheKey, layer: TextLayer) {
+        self.entries.insert(key, layer);
+    }
+
+    /// Drop every cached text layer belonging to `page_id` (all rotations).
+    /// Returns the number of removed entries.
+    pub fn remove_page(&mut self, page_id: PageId) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|key, _| key.page_id != page_id);
+        before - self.entries.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 struct CacheEntry {
