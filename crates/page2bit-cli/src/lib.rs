@@ -43,7 +43,7 @@ fn install_interrupt_handler() {
 fn install_interrupt_handler() {}
 
 fn usage(program: &str) -> String {
-    format!("usage: {program} {{convert,info,engines,serve}} ...")
+    format!("usage: {program} {{convert,info,engines,serve,integrate}} ...")
 }
 
 pub(crate) fn error(code: i32, message: &str) -> i32 {
@@ -528,6 +528,58 @@ fn serve_command(args: &[String]) -> i32 {
     }
 }
 
+fn integrate_command(args: &[String]) -> i32 {
+    if args.is_empty() {
+        return error(2, "the following arguments are required: action");
+    }
+    if args.len() > 1 {
+        return error(
+            2,
+            &format!("unrecognized arguments: {}", args[1..].join(" ")),
+        );
+    }
+    let action = args[0].as_str();
+    match action {
+        "install" => {
+            let exe = match env::current_exe() {
+                Ok(exe) => exe,
+                Err(err) => {
+                    return error(2, &format!("cannot determine current executable: {err}"))
+                }
+            };
+            match page2bit_platform::windows_shell::install_context_menu(&exe) {
+                Ok(()) => {
+                    println!("context menu installed");
+                    0
+                }
+                Err(err) => error(2, &err),
+            }
+        }
+        "uninstall" => match page2bit_platform::windows_shell::uninstall_context_menu() {
+            Ok(()) => {
+                println!("context menu uninstalled");
+                0
+            }
+            Err(err) => error(2, &err),
+        },
+        "status" => match page2bit_platform::windows_shell::context_menu_installed() {
+            Ok(true) => {
+                println!("installed");
+                0
+            }
+            Ok(false) => {
+                println!("not installed");
+                0
+            }
+            Err(err) => error(2, &err),
+        },
+        other => error(
+            2,
+            &format!("invalid choice: '{other}' (choose from 'install', 'uninstall', 'status')"),
+        ),
+    }
+}
+
 /// Entry point used by the binaries and tests. `program` is the displayed
 /// binary name (`pdftoall` for compatibility bins, `page2bit` for the viewer).
 pub fn run(program: &str, args: Vec<String>) -> i32 {
@@ -556,10 +608,11 @@ pub fn run(program: &str, args: Vec<String>) -> i32 {
             engines_command()
         }
         "serve" => serve_command(rest),
+        "integrate" => integrate_command(rest),
         other => error(
             2,
             &format!(
-                "invalid choice: '{other}' (choose from 'convert', 'info', 'engines', 'serve')"
+                "invalid choice: '{other}' (choose from 'convert', 'info', 'engines', 'serve', 'integrate')"
             ),
         ),
     }

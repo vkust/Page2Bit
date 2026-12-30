@@ -280,3 +280,41 @@ fn invalid_arguments_and_default_out_dir() {
     assert_eq!(missing.status, 2);
     assert!(missing.stderr.starts_with("error: "));
 }
+
+#[test]
+fn integrate_validates_arguments_and_status_is_read_only() {
+    let missing = run(&["integrate"]);
+    assert_eq!(missing.status, 2);
+    assert!(missing.stderr.starts_with("error: "));
+    let extra = run(&["integrate", "status", "extra"]);
+    assert_eq!(extra.status, 2);
+    let bogus = run(&["integrate", "bogus"]);
+    assert_eq!(bogus.status, 2);
+    assert!(bogus.stderr.contains("invalid choice: 'bogus'"));
+    let help = run(&["--help"]);
+    assert_eq!(help.status, 0);
+    assert!(help.stdout.contains("integrate"));
+
+    // `status` only reads the registry, so it is safe to run anywhere.
+    let status = run(&["integrate", "status"]);
+    #[cfg(windows)]
+    {
+        assert_eq!(status.status, 0, "{}", status.stderr);
+        let text = status.stdout.trim();
+        assert!(
+            text == "installed" || text == "not installed",
+            "unexpected status output: {text:?}"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(status.status, 2);
+        assert!(
+            status
+                .stderr
+                .contains("context menu is supported on Windows only"),
+            "unexpected stderr: {}",
+            status.stderr
+        );
+    }
+}

@@ -24,12 +24,14 @@ use page2bit_core::pdf_view::{
 use page2bit_core::unidoc_pack::{
     install_unidoc_pack, unidoc_status, UnidocStatus, UNIDOC_PACK_VERSION,
 };
+use page2bit_platform::instance::{InstanceRequest, InstanceServer};
 use page2bit_platform::process::{run_with_json_progress, ChildProgress};
 use page2bit_render::model::Document;
 use page2bit_viewer::cache::{CacheKey, TextCacheKey};
+use page2bit_viewer::convert_action::{convert_request_from_instance, ConvertRequest};
 use page2bit_viewer::jobs::{
-    render_document_bytes, spawn_cached_conversion, write_bytes_atomic, ConversionJob, JobState,
-    TargetFormat,
+    render_document_bytes, spawn_cached_conversion, unique_output_path, write_bytes_atomic,
+    ConversionJob, JobState, TargetFormat,
 };
 use page2bit_viewer::ocr::{
     choose_conversion_source, map_install_progress, map_ocr_pages, search_ocr_text,
@@ -62,6 +64,9 @@ use crate::tab::{
     base_sizes_and_rotations, file_title, page_scale_q, thumbnail_worker_page, worker_page_for,
     DocumentTab, SearchRun,
 };
+
+#[cfg(test)]
+static CHILD_PROGRAM_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 /// Delay before an edited search query starts a new document search.
@@ -144,6 +149,21 @@ pub struct Page2BitApp {
     error_dialog: Option<String>,
     last_error: Option<String>,
     theme: ThemePreference,
+    /// Requests handed over by later invocations via the single-instance
+    /// server (only present in the primary GUI instance).
+    instance_requests: Option<Receiver<InstanceRequest>>,
+    /// Keeps the single-instance listener alive for the app lifetime; dropping
+    /// it removes `instance.json`.
+    _instance_server: Option<InstanceServer>,
+}
+
+/// Startup inputs for the viewer window: initial files, an optional
+/// `--convert-to` request and the single-instance request channel/server.
+pub struct AppSession {
+    pub paths: Vec<PathBuf>,
+    pub convert: Option<ConvertRequest>,
+    pub instance_requests: Option<Receiver<InstanceRequest>>,
+    pub instance_server: Option<InstanceServer>,
 }
 
 struct ReloadProbe {
@@ -192,6 +212,13 @@ enum PendingAfterInstall {
         tab_id: u64,
         page_ids: Vec<PageId>,
         format: TargetFormat,
+        target: PathBuf,
+    },
+    /// Whole-file conversion of an external source (context menu / CLI
+    /// `--convert-to`), resumed after UniDoc installation.
+    ConvertFile {
+        format: TargetFormat,
+        path: PathBuf,
         target: PathBuf,
     },
     RegionOcr {
@@ -497,12 +524,22 @@ struct KeyPresses {
 }
 
 impl Page2BitApp {
-    pub fn new(cc: &CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Self {
+    pub fn new(cc: &CreationContext<'_>, session: AppSession) -> Self {
         cc.egui_ctx.set_theme(ThemePreference::System);
-        Self::with_paths(initial_paths)
+        Self::with_session(session)
     }
 
+    #[cfg(test)]
     fn with_paths(initial_paths: Vec<PathBuf>) -> Self {
+        Self::with_session(AppSession {
+            paths: initial_paths,
+            convert: None,
+            instance_requests: None,
+            instance_server: None,
+        })
+    }
+
+    fn with_session(session: AppSession) -> Self {
         let mut app = Self {
             worker: PdfWorker::spawn(),
             tabs: Vec::new(),
@@ -541,9 +578,14 @@ impl Page2BitApp {
             error_dialog: None,
             last_error: None,
             theme: ThemePreference::System,
+            instance_requests: session.instance_requests,
+            _instance_server: session.instance_server,
         };
-        for path in initial_paths {
+        for path in session.paths {
             app.open_path(path);
+        }
+        if let Some(request) = session.convert {
+            app.start_convert_request(request);
         }
         app
     }
@@ -1409,6 +1451,18 @@ impl Page2BitApp {
     }
 
     fn child_program() -> PathBuf {
+        #[cfg(test)]
+        {
+            // Unit tests run inside the test harness binary, which must never
+            // be spawned as a conversion child; tests override the program.
+            if let Some(path) = CHILD_PROGRAM_OVERRIDE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+            {
+                return path;
+            }
+        }
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("page2bit"))
     }
 
@@ -2523,6 +2577,98 @@ impl Page2BitApp {
         self.notice = Some(format!("Подготовка конвертации в {}…", format.label()));
     }
 
+    /// Start a whole-file conversion requested by `--convert-to`, the context
+    /// menu or another instance. Output goes next to the source via
+    /// [`unique_output_path`]; a missing UniDoc pack opens the explicit install
+    /// prompt and resumes only after the user clicks «Продолжить».
+    fn start_convert_request(&mut self, request: ConvertRequest) {
+        if self.install_modal.is_some() {
+            self.notice = Some("Дождитесь завершения текущей операции".to_string());
+            return;
+        }
+        let ConvertRequest { format, path } = request;
+        if !path.is_file() {
+            self.show_error(format!(
+                "Не удалось конвертировать: файл не найден или не является обычным файлом:\n{}",
+                path.display()
+            ));
+            return;
+        }
+        let target = unique_output_path(&path, format);
+        let status = unidoc_status();
+        self.unidoc_status = status.clone();
+        if !status.installed {
+            self.open_install_prompt(Some(PendingAfterInstall::ConvertFile {
+                format,
+                path,
+                target,
+            }));
+            return;
+        }
+        self.begin_external_conversion(format, path, target);
+    }
+
+    /// Enqueue a child-process conversion of an external source file (not a
+    /// tab subset) into `target`, shown in the shared conversion modal.
+    fn begin_external_conversion(&mut self, format: TargetFormat, path: PathBuf, target: PathBuf) {
+        if !path.is_file() {
+            self.show_error(format!(
+                "Не удалось конвертировать: файл не найден или не является обычным файлом:\n{}",
+                path.display()
+            ));
+            return;
+        }
+        let id = self.alloc_job_id();
+        let label = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| path.display().to_string());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = match ConversionJob::new_preparing(id, label, format, target, cancel) {
+            Ok(job) => job,
+            Err(message) => {
+                self.show_error(format!("Не удалось создать задачу конвертации:\n{message}"));
+                return;
+            }
+        };
+        let job = job.start_child_process(Self::child_program(), path);
+        self.conversion_jobs.push(job);
+        self.notice = Some(format!("Конвертация в {}…", format.label()));
+    }
+
+    /// Apply requests delivered by the single-instance server thread.
+    fn poll_instance_requests(&mut self, ctx: &Context) {
+        let Some(receiver) = &self.instance_requests else {
+            return;
+        };
+        let mut requests = Vec::new();
+        while let Ok(request) = receiver.try_recv() {
+            requests.push(request);
+        }
+        for request in requests {
+            match request {
+                InstanceRequest::Open { files } => {
+                    for path in files {
+                        self.open_path(path);
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                InstanceRequest::ConvertTo { format, path } => {
+                    match convert_request_from_instance(&format, path) {
+                        Ok(request) => self.start_convert_request(request),
+                        Err(message) => {
+                            self.show_error(format!("Не удалось начать конвертацию:\n{message}"))
+                        }
+                    }
+                }
+                InstanceRequest::Activate => {
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+            }
+        }
+    }
+
     fn poll_jobs(&mut self) {
         for job in &mut self.conversion_jobs {
             job.poll();
@@ -2615,6 +2761,11 @@ impl Page2BitApp {
                 format,
                 target,
             } => self.begin_child_conversion(tab_id, page_ids, format, target),
+            PendingAfterInstall::ConvertFile {
+                format,
+                path,
+                target,
+            } => self.begin_external_conversion(format, path, target),
             PendingAfterInstall::RegionOcr {
                 tab_id,
                 page_index,
@@ -4210,6 +4361,8 @@ impl Page2BitApp {
         let terminal = job.state.is_terminal();
         let mut cancel = false;
         let mut close = false;
+        let mut open_file: Option<PathBuf> = None;
+        let mut open_folder: Option<PathBuf> = None;
         let modal = Modal::new(Id::unique("page2bit-convert-modal")).show(ctx, |ui| {
             ui.set_max_width(480.0);
             ui.heading(format!("Конвертация в {}", format.label()));
@@ -4249,6 +4402,22 @@ impl Page2BitApp {
                     if ui.button("Закрыть").clicked() {
                         close = true;
                     }
+                    if let JobState::Done { target } = &state {
+                        if ui
+                            .button("Показать в папке")
+                            .on_hover_text("Открыть папку с результатом")
+                            .clicked()
+                        {
+                            open_folder = Some(target.clone());
+                        }
+                        if ui
+                            .button("Открыть файл")
+                            .on_hover_text("Открыть результат в приложении по умолчанию")
+                            .clicked()
+                        {
+                            open_file = Some(target.clone());
+                        }
+                    }
                 } else if ui.button("Отмена").clicked() {
                     cancel = true;
                 }
@@ -4260,6 +4429,15 @@ impl Page2BitApp {
         if cancel {
             if let Some(job) = self.conversion_jobs.first() {
                 job.request_cancel();
+            }
+        }
+        if let Some(target) = open_file {
+            if let Err(message) = page2bit_platform::open_path(&target) {
+                self.show_error(format!("Не удалось открыть файл:\n{message}"));
+            }
+        } else if let Some(target) = open_folder {
+            if let Err(message) = page2bit_platform::open_in_folder(&target) {
+                self.show_error(format!("Не удалось открыть папку:\n{message}"));
             }
         }
         if close {
@@ -4690,6 +4868,7 @@ impl Page2BitApp {
         self.handle_window_close_request(&ctx, close_requested);
         self.handle_events(&ctx);
         self.poll_background();
+        self.poll_instance_requests(&ctx);
         self.handle_hotkeys(&ctx);
 
         let dropped_files: Vec<PathBuf> = ctx.input(|i| {
@@ -4957,6 +5136,11 @@ impl Page2BitApp {
 
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if self.instance_requests.is_some() {
+            // The single-instance server thread delivers into a channel; poll
+            // it regularly so handoffs are picked up without user input.
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 }
@@ -9628,5 +9812,255 @@ mod tests {
         assert!(app.region_ocr_action.is_some());
         app.region_ocr_action = None;
         assert!(app.error_dialog.is_none());
+    }
+
+    struct ChildProgramGuard;
+
+    impl ChildProgramGuard {
+        fn set(path: &Path) -> Self {
+            *CHILD_PROGRAM_OVERRIDE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(path.to_path_buf());
+            Self
+        }
+    }
+
+    impl Drop for ChildProgramGuard {
+        fn drop(&mut self) {
+            *CHILD_PROGRAM_OVERRIDE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
+
+    #[test]
+    fn startup_convert_prompts_for_unidoc_and_resumes_external_job() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("plan.png");
+        png(&source, 32, 24, [10, 20, 30, 255]);
+        let missing = temp.path().join("missing-unidoc");
+        let _env = EnvGuard::set("PDFTOALL_UNIDOC_DIR", missing.to_str().unwrap());
+        let _child = ChildProgramGuard::set(Path::new("does-not-exist-page2bit-child"));
+
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_session(AppSession {
+            paths: Vec::new(),
+            convert: Some(ConvertRequest {
+                format: TargetFormat::Md,
+                path: source.clone(),
+            }),
+            instance_requests: None,
+            instance_server: None,
+        });
+        assert!(app.tabs.is_empty());
+        assert!(app.conversion_jobs.is_empty());
+        assert!(!missing.exists(), "no pack was downloaded by the UI");
+        let target = temp.path().join("plan.md");
+        assert!(!target.exists());
+        let modal = app.install_modal.as_ref().expect("install prompt");
+        assert!(matches!(modal.phase, InstallPhase::Prompt));
+        match modal.pending.clone().expect("pending conversion") {
+            PendingAfterInstall::ConvertFile {
+                format,
+                path,
+                target: pending_target,
+            } => {
+                assert_eq!(format, TargetFormat::Md);
+                assert_eq!(path, source);
+                assert_eq!(pending_target, target);
+            }
+            other => panic!("unexpected pending: {other:?}"),
+        }
+        frame(&mut app, &ctx);
+        assert!(app.install_modal.is_some());
+
+        // A conversion request while the install prompt is open must not
+        // replace the pending action.
+        app.start_convert_request(ConvertRequest {
+            format: TargetFormat::Docx,
+            path: temp.path().join("other.png"),
+        });
+        assert!(matches!(
+            app.install_modal.as_ref().unwrap().pending,
+            Some(PendingAfterInstall::ConvertFile {
+                format: TargetFormat::Md,
+                ..
+            })
+        ));
+
+        // «Продолжить» resumes the pending conversion as a child job.
+        let pending = app.install_modal.take().unwrap().pending.unwrap();
+        app.resume_pending_after_install(pending);
+        assert_eq!(app.conversion_jobs.len(), 1);
+        assert_eq!(app.conversion_jobs[0].format, TargetFormat::Md);
+        assert_eq!(app.conversion_jobs[0].target, target);
+        assert_eq!(app.conversion_jobs[0].label, "plan.png");
+        assert!(app.conversion_jobs[0].is_active());
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(15), |app| {
+                app.conversion_jobs
+                    .first()
+                    .is_some_and(|job| job.is_terminal())
+            }),
+            "external conversion job did not finish"
+        );
+        assert!(matches!(app.conversion_jobs[0].state, JobState::Failed(_)));
+        assert!(!target.exists());
+        let temp_dir = app.conversion_jobs[0].temp_dir.path().to_path_buf();
+        app.conversion_jobs.remove(0);
+        assert!(!temp_dir.exists(), "temp dir must be removed on job close");
+        drop(app);
+
+        // Missing source files are rejected with an error dialog, no job/prompt.
+        let mut app = Page2BitApp::with_paths(Vec::new());
+        app.start_convert_request(ConvertRequest {
+            format: TargetFormat::Docx,
+            path: temp.path().join("gone.pdf"),
+        });
+        assert!(app.conversion_jobs.is_empty());
+        assert!(app.install_modal.is_none());
+        assert!(app
+            .error_dialog
+            .as_deref()
+            .is_some_and(|message| message.contains("gone.pdf")));
+    }
+
+    #[test]
+    fn instance_requests_open_files_convert_and_activate() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("photo.png");
+        png(&source, 64, 48, [30, 90, 200, 255]);
+        let missing = temp.path().join("missing-unidoc");
+        let _env = EnvGuard::set("PDFTOALL_UNIDOC_DIR", missing.to_str().unwrap());
+        let _child = ChildProgramGuard::set(Path::new("does-not-exist-page2bit-child"));
+
+        let ctx = Context::default();
+        let (tx, rx) = mpsc::channel();
+        let mut app = Page2BitApp::with_session(AppSession {
+            paths: Vec::new(),
+            convert: None,
+            instance_requests: Some(rx),
+            instance_server: None,
+        });
+        frame(&mut app, &ctx);
+        assert!(app.tabs.is_empty());
+
+        // Incoming Open opens files in tabs.
+        tx.send(InstanceRequest::Open {
+            files: vec![source.clone()],
+        })
+        .unwrap();
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs.len() == 1 && app.tabs[0].session.page_count() == 1
+            }),
+            "incoming Open did not open the file: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none());
+        assert_eq!(app.tabs[0].path.as_deref(), Some(source.as_path()));
+
+        // Incoming ConvertTo shows the explicit UniDoc install prompt.
+        tx.send(InstanceRequest::ConvertTo {
+            format: "md".to_string(),
+            path: source.clone(),
+        })
+        .unwrap();
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(5), |app| {
+                app.install_modal.is_some()
+            }),
+            "incoming ConvertTo did not open the install prompt"
+        );
+        let modal = app.install_modal.as_ref().unwrap();
+        assert!(matches!(modal.phase, InstallPhase::Prompt));
+        match modal.pending.clone().expect("pending conversion") {
+            PendingAfterInstall::ConvertFile {
+                format,
+                path,
+                target,
+            } => {
+                assert_eq!(format, TargetFormat::Md);
+                assert_eq!(path, source);
+                assert_eq!(target, temp.path().join("photo.md"));
+            }
+            other => panic!("unexpected pending: {other:?}"),
+        }
+        // A second ConvertTo while the prompt is open is ignored.
+        tx.send(InstanceRequest::ConvertTo {
+            format: "docx".to_string(),
+            path: source.clone(),
+        })
+        .unwrap();
+        frame(&mut app, &ctx);
+        assert!(matches!(
+            app.install_modal.as_ref().unwrap().pending,
+            Some(PendingAfterInstall::ConvertFile {
+                format: TargetFormat::Md,
+                ..
+            })
+        ));
+
+        // Resuming the pending conversion spawns the child job (fake child
+        // fails cleanly, target stays untouched and temp is cleaned up).
+        let pending = app.install_modal.take().unwrap().pending.unwrap();
+        app.resume_pending_after_install(pending);
+        assert_eq!(app.conversion_jobs.len(), 1);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(15), |app| {
+                app.conversion_jobs
+                    .first()
+                    .is_some_and(|job| job.is_terminal())
+            }),
+            "external conversion job did not finish"
+        );
+        assert!(matches!(app.conversion_jobs[0].state, JobState::Failed(_)));
+        assert!(!temp.path().join("photo.md").exists());
+        let temp_dir = app.conversion_jobs[0].temp_dir.path().to_path_buf();
+        app.conversion_jobs.remove(0);
+        assert!(!temp_dir.exists());
+
+        // Invalid format and missing path produce readable errors.
+        tx.send(InstanceRequest::ConvertTo {
+            format: "pdf".to_string(),
+            path: source.clone(),
+        })
+        .unwrap();
+        frame(&mut app, &ctx);
+        assert!(app
+            .error_dialog
+            .as_deref()
+            .is_some_and(|message| message.contains("unsupported format 'pdf'")));
+        app.error_dialog = None;
+        app.last_error = None;
+
+        tx.send(InstanceRequest::ConvertTo {
+            format: "md".to_string(),
+            path: temp.path().join("gone.png"),
+        })
+        .unwrap();
+        frame(&mut app, &ctx);
+        assert!(app
+            .error_dialog
+            .as_deref()
+            .is_some_and(|message| message.contains("file not found")));
+        app.error_dialog = None;
+        app.last_error = None;
+
+        // Activate asks the viewport to take focus.
+        tx.send(InstanceRequest::Activate).unwrap();
+        let output = frame_output(&mut app, &ctx, Default::default());
+        assert!(
+            viewport_commands(&output).contains(&ViewportCommand::Focus),
+            "Activate did not request window focus: {:?}",
+            viewport_commands(&output)
+        );
+        drop(app);
     }
 }

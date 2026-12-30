@@ -8,6 +8,7 @@ description = "Page2Bit CLI and pdftoall compatibility binaries"
 [dependencies]
 page2bit-api = { path = "../page2bit-api" }
 page2bit-core = { path = "../page2bit-core" }
+page2bit-platform = { path = "../page2bit-platform" }
 serde_json = "1"
 
 [dev-dependencies]

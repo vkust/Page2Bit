@@ -2,6 +2,7 @@
 //! thumbnails and the PDFium worker.
 
 pub mod cache;
+pub mod convert_action;
 pub mod jobs;
 pub mod ocr;
 pub mod region;

@@ -54,6 +54,109 @@ fn unknown_option_prints_error_and_exits_2() {
 }
 
 #[test]
+fn integrate_status_is_read_only_and_bad_arguments_exit_2() {
+    let status = binary().args(["integrate", "status"]).output().unwrap();
+    #[cfg(windows)]
+    {
+        assert!(
+            status.status.success(),
+            "status exit {:?}, stderr: {}",
+            status.status,
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&status.stdout);
+        let text = stdout.trim();
+        assert!(
+            text == "installed" || text == "not installed",
+            "unexpected status output: {stdout:?}"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(status.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&status.stderr)
+            .contains("context menu is supported on Windows only"));
+    }
+
+    for args in [
+        vec!["integrate"],
+        vec!["integrate", "bogus"],
+        vec!["integrate", "status", "extra"],
+    ] {
+        let output = binary().args(&args).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?} should exit 2, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let help = binary().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("integrate"));
+}
+
+#[test]
+fn convert_to_argument_errors_exit_2_before_starting_the_gui() {
+    let bad_format = binary()
+        .args(["--convert-to", "pdf", "whatever.pdf"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_format.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&bad_format.stderr);
+    assert!(
+        stderr.contains("error: unsupported format 'pdf'"),
+        "unexpected stderr: {stderr:?}"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("absent.pdf");
+    for args in [
+        vec![
+            "--convert-to".to_string(),
+            "md".to_string(),
+            missing.to_string_lossy().into_owned(),
+        ],
+        vec![
+            "--convert-to=md".to_string(),
+            missing.to_string_lossy().into_owned(),
+        ],
+    ] {
+        let output = binary().args(&args).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?} should exit 2, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("error: ") && stderr.contains("not found"),
+            "unexpected stderr: {stderr:?}"
+        );
+    }
+
+    let sample = sample_pdf();
+    let extra = binary()
+        .arg("--convert-to")
+        .arg("md")
+        .arg(&sample)
+        .arg("extra")
+        .output()
+        .unwrap();
+    assert_eq!(extra.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&extra.stderr);
+    assert!(
+        stderr.contains("error: unrecognized arguments: extra"),
+        "unexpected stderr: {stderr:?}"
+    );
+
+    let missing_value = binary().args(["--convert-to", "md"]).output().unwrap();
+    assert_eq!(missing_value.status.code(), Some(2));
+}
+
+#[test]
 fn info_subcommand_uses_cli_path() {
     let sample = sample_pdf();
     assert!(sample.is_file(), "sample missing: {}", sample.display());
