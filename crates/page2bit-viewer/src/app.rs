@@ -6455,17 +6455,29 @@ fn encode_rendered_image(
     }
 }
 
+/// Build arboard image data from a rendered page: arboard expects raw RGBA8
+/// row-major pixels (`width * height * 4` bytes), not encoded image files.
+fn clipboard_image_data(rendered: &RenderedPage) -> Result<arboard::ImageData<'_>, String> {
+    let expected = rendered
+        .width
+        .checked_mul(rendered.height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "некорректный размер изображения области".to_string())?;
+    if rendered.width == 0 || rendered.height == 0 || rendered.rgba.len() != expected {
+        return Err("некорректный размер изображения области".to_string());
+    }
+    Ok(arboard::ImageData {
+        width: rendered.width,
+        height: rendered.height,
+        bytes: std::borrow::Cow::Borrowed(rendered.rgba.as_slice()),
+    })
+}
+
 fn copy_rendered_to_clipboard(rendered: &RenderedPage) -> Result<(), String> {
-    let bytes = encode_rendered_png(rendered)?;
+    let image = clipboard_image_data(rendered)?;
     let mut clipboard =
         arboard::Clipboard::new().map_err(|err| format!("буфер обмена недоступен: {err}"))?;
-    clipboard
-        .set_image(arboard::ImageData {
-            width: rendered.width,
-            height: rendered.height,
-            bytes: std::borrow::Cow::Owned(bytes),
-        })
-        .map_err(|err| err.to_string())
+    clipboard.set_image(image).map_err(|err| err.to_string())
 }
 
 fn image_extension(format: ImageExportFormat) -> &'static str {
@@ -8842,6 +8854,33 @@ mod tests {
         assert_eq!(app2.conversion_jobs[1].state, JobState::Cancelled);
         assert!(app2.error_dialog.is_none());
         assert!(app.tabs[0].session.ocr_for_page_index(1).is_some());
+    }
+
+    #[test]
+    fn clipboard_image_data_uses_raw_rgba_pixels() {
+        let rendered = RenderedPage {
+            width: 2,
+            height: 2,
+            rgba: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        };
+        let image = clipboard_image_data(&rendered).expect("valid RGBA image");
+        assert_eq!(image.width, 2);
+        assert_eq!(image.height, 2);
+        assert_eq!(image.bytes.len(), 2 * 2 * 4);
+        assert_eq!(image.bytes.as_ref(), rendered.rgba.as_slice());
+
+        let short = RenderedPage {
+            width: 2,
+            height: 1,
+            rgba: vec![0; 3],
+        };
+        assert!(clipboard_image_data(&short).is_err());
+        let empty = RenderedPage {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+        assert!(clipboard_image_data(&empty).is_err());
     }
 
     #[test]
