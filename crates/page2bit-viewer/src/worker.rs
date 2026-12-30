@@ -1,8 +1,9 @@
 //! Single background thread owning all in-process PDFium calls.
 //!
 //! The UI thread never touches PDFium: it sends [`WorkerCommand`]s and polls
-//! [`WorkerEvent`]s. Open PDF documents are cached by path and dropped on
-//! [`WorkerCommand::CloseSource`] or when the worker is shut down.
+//! [`WorkerEvent`]s. Open PDF documents and probed source geometry are cached
+//! by path and dropped on [`WorkerCommand::CloseSource`] or when the worker is
+//! shut down.
 
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -11,12 +12,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
 use std::thread;
 
-use page2bit_core::image_input::is_image_file;
 use page2bit_core::page_set::{probe_source, write_pdf, SavePlan, SourceInfo, SourceKind};
 use page2bit_core::pdf_view::{
     page_text, render_image_page, render_pdf_page, PageText, RenderedPage,
 };
-use pdfium_render::prelude::{PdfDocument, PdfPageRenderRotation, Pdfium};
+use pdfium_render::prelude::{PdfDocument, Pdfium};
 
 use crate::view::displayed_size_pt;
 
@@ -160,11 +160,15 @@ fn worker_main(commands: Receiver<WorkerCommand>, events: Sender<WorkerEvent>) {
         }
     }
     state.documents.clear();
+    state.sources.clear();
 }
 
 #[derive(Default)]
 struct WorkerState {
     documents: HashMap<PathBuf, PdfDocument<'static>>,
+    /// Probed geometry from core `probe_source`, cached for thumbnails and
+    /// re-probes so the worker never re-implements the `SourceInfo` contract.
+    sources: HashMap<PathBuf, SourceInfo>,
 }
 
 impl WorkerState {
@@ -187,60 +191,32 @@ impl WorkerState {
             .get(path)
             .ok_or_else(|| format!("PDF document was not loaded: {}", path.display()))
     }
-}
 
-fn pdf_rotation_degrees(rotation: PdfPageRenderRotation) -> i32 {
-    match rotation {
-        PdfPageRenderRotation::None => 0,
-        PdfPageRenderRotation::Degrees90 => 90,
-        PdfPageRenderRotation::Degrees180 => 180,
-        PdfPageRenderRotation::Degrees270 => 270,
+    fn source_info(&mut self, path: &Path) -> Result<&SourceInfo, String> {
+        if !self.sources.contains_key(path) {
+            let info = probe_source(path).map_err(|err| err.message)?;
+            self.sources.insert(path.to_path_buf(), info);
+        }
+        self.sources
+            .get(path)
+            .ok_or_else(|| format!("source info was not loaded: {}", path.display()))
     }
 }
 
 fn probe(state: &mut WorkerState, path: &Path) -> Result<SourceInfo, String> {
-    let path_string = path.to_string_lossy();
-    if is_image_file(&path_string) {
-        return probe_source(path).map_err(|err| err.message);
+    match probe_source(path) {
+        Ok(info) => {
+            state.sources.insert(path.to_path_buf(), info.clone());
+            // Re-probing a source invalidates any previously cached document
+            // so the next render loads the current file contents.
+            state.documents.remove(path);
+            Ok(info)
+        }
+        Err(err) => {
+            state.sources.remove(path);
+            Err(err.message)
+        }
     }
-    if !path.is_file() {
-        return Err(format!("PDF file not found: {}", path.display()));
-    }
-    let pdfium = WorkerState::pdfium()?;
-    let document = pdfium
-        .load_pdf_from_file(path, None)
-        .map_err(|err| format!("cannot open PDF: {err}"))?;
-    let page_count = document.pages().len();
-    if page_count <= 0 {
-        return Err("PDF has no pages".to_string());
-    }
-    let mut page_sizes_pt = Vec::with_capacity(page_count as usize);
-    let mut page_rotations = Vec::with_capacity(page_count as usize);
-    for index in 0..page_count {
-        let page = document
-            .pages()
-            .get(index)
-            .map_err(|err| format!("cannot read PDF page {}: {err}", index + 1))?;
-        let rotation = page.rotation().map(pdf_rotation_degrees).unwrap_or(0);
-        let width = f64::from(page.width().value);
-        let height = f64::from(page.height().value);
-        // PDFium reports dimensions with the intrinsic /Rotate already
-        // applied; store the unrotated base size plus the rotation separately.
-        let size = if rotation == 90 || rotation == 270 {
-            [height, width]
-        } else {
-            [width, height]
-        };
-        page_sizes_pt.push(size);
-        page_rotations.push(rotation);
-    }
-    state.documents.insert(path.to_path_buf(), document);
-    Ok(SourceInfo {
-        kind: SourceKind::Pdf(path.to_path_buf()),
-        page_count: page_count as usize,
-        page_sizes_pt,
-        page_rotations,
-    })
 }
 
 fn render_page(
@@ -262,47 +238,24 @@ fn render_page(
     }
 }
 
-/// Displayed size of a page in points at `page.rotation` (absolute final).
+/// Displayed size of a page in points at `page.rotation` (absolute final),
+/// derived from the core `SourceInfo` geometry contract.
 fn displayed_page_size(state: &mut WorkerState, page: &WorkerPage) -> Result<[f64; 2], String> {
-    match &page.source_kind {
-        SourceKind::Pdf(path) => {
-            let document = state.document(path)?;
-            let count = document.pages().len();
-            if page.page_index >= count as usize {
-                return Err(format!(
-                    "page index {} out of range ({count} pages)",
-                    page.page_index
-                ));
-            }
-            let pdf_page = document
-                .pages()
-                .get(page.page_index as i32)
-                .map_err(|err| format!("cannot read PDF page {}: {err}", page.page_index + 1))?;
-            let intrinsic = pdf_page.rotation().map(pdf_rotation_degrees).unwrap_or(0);
-            let width = f64::from(pdf_page.width().value);
-            let height = f64::from(pdf_page.height().value);
-            let base = if intrinsic == 90 || intrinsic == 270 {
-                [height, width]
-            } else {
-                [width, height]
-            };
-            Ok(displayed_size_pt(base, page.rotation))
-        }
-        SourceKind::Image(path) => {
-            let info = probe_source(path).map_err(|err| err.message)?;
-            let base = info
-                .page_sizes_pt
-                .get(page.page_index)
-                .copied()
-                .ok_or_else(|| {
-                    format!(
-                        "image page index {} out of range ({} pages)",
-                        page.page_index, info.page_count
-                    )
-                })?;
-            Ok(displayed_size_pt(base, page.rotation))
-        }
-    }
+    let path = match &page.source_kind {
+        SourceKind::Pdf(path) | SourceKind::Image(path) => path,
+    };
+    let info = state.source_info(path)?;
+    let base = info
+        .page_sizes_pt
+        .get(page.page_index)
+        .copied()
+        .ok_or_else(|| {
+            format!(
+                "page index {} out of range ({} pages)",
+                page.page_index, info.page_count
+            )
+        })?;
+    Ok(displayed_size_pt(base, page.rotation))
 }
 
 fn render_thumbnail(
@@ -406,6 +359,7 @@ fn handle_command(state: &mut WorkerState, command: WorkerCommand, events: &Send
         }
         WorkerCommand::CloseSource { path } => {
             state.documents.remove(&path);
+            state.sources.remove(&path);
             return;
         }
     };
