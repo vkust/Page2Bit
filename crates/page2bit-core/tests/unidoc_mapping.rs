@@ -1,7 +1,7 @@
 //! UniDoc JSON contract mapping and validation (mirrors `tests/test_unidoc_engine.py`).
 
-use pdftoall::error::ErrorKind;
-use pdftoall::unidoc::{document_from_unidoc_payload, unidoc_timeout};
+use page2bit_core::error::ErrorKind;
+use page2bit_core::unidoc::{document_from_unidoc_payload, unidoc_timeout};
 use serde_json::{json, Value};
 
 const TINY_PNG_B64: &str =

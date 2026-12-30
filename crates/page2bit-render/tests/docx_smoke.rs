@@ -1,7 +1,7 @@
 use std::io::{Cursor, Read};
 
-use pdftoall_render::docx::{render_docx_bytes, render_docx_mode_bytes};
-use pdftoall_render::model::Document;
+use page2bit_render::docx::{render_docx_bytes, render_docx_mode_bytes};
+use page2bit_render::model::Document;
 
 const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 

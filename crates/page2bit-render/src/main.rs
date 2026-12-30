@@ -2,15 +2,15 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use pdftoall_render::model::Document;
-use pdftoall_render::pptx::render_pptx_bytes;
-use pdftoall_render::{
+use page2bit_render::model::Document;
+use page2bit_render::pptx::render_pptx_bytes;
+use page2bit_render::{
     docx::render_docx_mode_bytes, markdown::render_markdown, xlsx::render_xlsx_bytes,
 };
 
 fn usage() -> ! {
     eprintln!(
-        "usage: pdftoall-render [markdown|xlsx|pptx|docx] <document.json> <output> [layout|flow]"
+        "usage: page2bit-render [markdown|xlsx|pptx|docx] <document.json> <output> [layout|flow]"
     );
     std::process::exit(2);
 }

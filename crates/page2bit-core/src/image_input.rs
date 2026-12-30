@@ -12,7 +12,7 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat};
-use pdftoall_render::model::{Block, Document, ImageAsset, Page};
+use page2bit_render::model::{Block, Document, ImageAsset, Page};
 
 use crate::error::{PdftoallError, Result};
 

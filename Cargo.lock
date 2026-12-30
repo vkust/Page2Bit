@@ -651,6 +651,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "page2bit-core"
+version = "0.1.43"
+dependencies = [
+ "base64 0.22.1",
+ "image",
+ "page2bit-render",
+ "pdfium-render",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tiff",
+ "ureq",
+ "uuid",
+ "zip",
+]
+
+[[package]]
+name = "page2bit-render"
+version = "0.1.43"
+dependencies = [
+ "base64 0.22.1",
+ "png",
+ "regex",
+ "serde",
+ "serde_json",
+ "ttf-parser",
+ "zip",
+]
+
+[[package]]
 name = "pdfium-render"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -674,37 +705,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
-]
-
-[[package]]
-name = "pdftoall"
-version = "0.1.43"
-dependencies = [
- "base64 0.22.1",
- "image",
- "pdfium-render",
- "pdftoall-render",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tiff",
- "ureq",
- "uuid",
- "zip",
-]
-
-[[package]]
-name = "pdftoall-render"
-version = "0.1.43"
-dependencies = [
- "base64 0.22.1",
- "png",
- "regex",
- "serde",
- "serde_json",
- "ttf-parser",
- "zip",
 ]
 
 [[package]]

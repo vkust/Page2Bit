@@ -6,8 +6,8 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
 
-use pdftoall::error::ErrorKind;
-use pdftoall::unidoc_pack::*;
+use page2bit_core::error::ErrorKind;
+use page2bit_core::unidoc_pack::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;

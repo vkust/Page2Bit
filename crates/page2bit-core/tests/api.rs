@@ -286,11 +286,11 @@ fn file_url(path: &Path) -> String {
 
 #[test]
 fn api_end_to_end() {
-    let listener = pdftoall::api::bind("127.0.0.1", 0).unwrap();
+    let listener = page2bit_core::api::bind("127.0.0.1", 0).unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = pdftoall::api::ApiState::new();
+    let state = page2bit_core::api::ApiState::new();
     thread::spawn(move || {
-        let _ = pdftoall::api::serve_listener(listener, state);
+        let _ = page2bit_core::api::serve_listener(listener, state);
     });
 
     // Health and CORS.
@@ -593,7 +593,7 @@ fn api_end_to_end() {
     );
 
     // Sample PDF through UniDoc (flow + layout) when available.
-    if pdftoall::unidoc::unidoc_bin().is_some() {
+    if page2bit_core::unidoc::unidoc_bin().is_some() {
         let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")

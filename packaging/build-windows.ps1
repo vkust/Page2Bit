@@ -34,7 +34,7 @@ Remove-Item -Recurse -Force $appDir, (Join-Path $buildDir "smoke") -ErrorAction 
 New-Item -ItemType Directory -Force -Path $packageDir, $appDir | Out-Null
 
 $cargo = Get-Command cargo -ErrorAction Stop
-& $cargo.Source build --release --locked -p pdftoall --bin pdftoall --target $Triple
+& $cargo.Source build --release --locked -p page2bit-core --bin pdftoall --target $Triple
 if ($LASTEXITCODE -ne 0) { throw "cargo build of pdftoall failed" }
 
 $targetBase = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }

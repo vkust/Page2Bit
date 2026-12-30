@@ -13,8 +13,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use page2bit_render::model::{cell_visual_lines, sanitize_text, Document, Page, TextLine, TextRun};
 use pdfium_render::prelude::{PdfPage, PdfPageRenderRotation, Pdfium};
-use pdftoall_render::model::{cell_visual_lines, sanitize_text, Document, Page, TextLine, TextRun};
 
 static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
 

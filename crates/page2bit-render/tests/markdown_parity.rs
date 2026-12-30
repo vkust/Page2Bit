@@ -1,5 +1,5 @@
-use pdftoall_render::model::Document;
-use pdftoall_render::render_markdown;
+use page2bit_render::model::Document;
+use page2bit_render::render_markdown;
 
 fn assert_fixture(json: &str, expected: &str) {
     let doc: Document = serde_json::from_str(json).expect("fixture JSON");

@@ -1,5 +1,5 @@
 [package]
-name = "pdftoall-render"
+name = "page2bit-render"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,9 +15,9 @@ ttf-parser = "0.25"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [lib]
-name = "pdftoall_render"
+name = "page2bit_render"
 path = "src/lib.rs"
 
 [[bin]]
-name = "pdftoall-render"
+name = "page2bit-render"
 path = "src/main.rs"

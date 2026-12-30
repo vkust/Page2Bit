@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use pdftoall_render::model::{
+use page2bit_render::model::{
     sanitize_text, Block, Document, ImageAsset, Page, Table, TableCell, TextLine, TextRun,
 };
 use serde_json::Value;

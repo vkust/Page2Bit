@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use image::RgbaImage;
-use pdftoall::error::ErrorKind;
-use pdftoall::libreoffice::validate_libreoffice_output;
-use pdftoall::pipeline::{convert, detect, has_dominant_merged_table, parse, ConvertOptions};
+use page2bit_core::error::ErrorKind;
+use page2bit_core::libreoffice::validate_libreoffice_output;
+use page2bit_core::pipeline::{convert, detect, has_dominant_merged_table, parse, ConvertOptions};
 use zip::ZipArchive;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -282,7 +282,8 @@ fn libreoffice_validation_and_unsupported_format() {
         err.message
     );
 
-    let err = pdftoall::convert_with_libreoffice("/nonexistent.pdf", "xlsx", None).unwrap_err();
+    let err =
+        page2bit_core::convert_with_libreoffice("/nonexistent.pdf", "xlsx", None).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Value);
     assert!(
         err.message.contains("LibreOffice path supports"),
@@ -292,7 +293,7 @@ fn libreoffice_validation_and_unsupported_format() {
 }
 
 fn unidoc_available() -> bool {
-    pdftoall::unidoc::unidoc_bin().is_some()
+    page2bit_core::unidoc::unidoc_bin().is_some()
 }
 
 #[test]
@@ -306,7 +307,8 @@ fn image_to_pdf_is_readable_by_unidoc() {
     let png = tmp.path().join("photo.png");
     make_png(&png);
     let pdf = tmp.path().join("wrapped.pdf");
-    pdftoall::image_input::image_to_pdf(&png.to_string_lossy(), &pdf.to_string_lossy()).unwrap();
+    page2bit_core::image_input::image_to_pdf(&png.to_string_lossy(), &pdf.to_string_lossy())
+        .unwrap();
     let src = pdf.to_string_lossy().into_owned();
     let info = detect(&src).unwrap();
     assert_eq!(info.pages, 1);
@@ -318,13 +320,13 @@ fn image_to_pdf_is_readable_by_unidoc() {
 #[test]
 fn word_positions_are_attached_via_pdfium() {
     let _lock = ENV_LOCK.lock().unwrap();
-    if !unidoc_available() || !pdftoall::word_positions::pdfium_available() {
+    if !unidoc_available() || !page2bit_core::word_positions::pdfium_available() {
         eprintln!("skipping: unidoc-engine or PDFium library not installed");
         return;
     }
     let src = sample_pdf().to_string_lossy().into_owned();
     let mut doc = parse(&src, "unidoc").unwrap();
-    assert!(pdftoall::word_positions::needs_word_positions(&doc));
+    assert!(page2bit_core::word_positions::needs_word_positions(&doc));
     let lines_before: usize = doc
         .pages
         .iter()
@@ -333,8 +335,8 @@ fn word_positions_are_attached_via_pdfium() {
         .filter(|line| !line.text.trim().is_empty())
         .count();
     assert!(lines_before > 0);
-    pdftoall::word_positions::attach_word_positions(&mut doc, &src);
-    let with_boxes: Vec<&pdftoall_render::model::TextLine> = doc
+    page2bit_core::word_positions::attach_word_positions(&mut doc, &src);
+    let with_boxes: Vec<&page2bit_render::model::TextLine> = doc
         .pages
         .iter()
         .flat_map(|page| page.blocks.iter())
@@ -474,7 +476,7 @@ fn detect_counts_two_and_three_columns_on_corpus() {
 
 #[test]
 fn dominant_merged_table_detection() {
-    use pdftoall_render::model::{Block, Document, Page, Table, TableCell};
+    use page2bit_render::model::{Block, Document, Page, Table, TableCell};
     let cell = TableCell {
         rowspan: 2,
         colspan: 1,

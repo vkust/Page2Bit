@@ -63,7 +63,7 @@ def workspace_lock_versions() -> dict[str, str]:
         return {}
     text = WORKSPACE_LOCK.read_text(encoding="utf-8")
     versions: dict[str, str] = {}
-    for name in ("pdftoall", "pdftoall-render"):
+    for name in ("page2bit-core", "page2bit-render", "page2bit-api", "page2bit-cli", "page2bit-platform", "page2bit-viewer"):
         match = re.search(rf'(?ms)^name = "{re.escape(name)}"\s*$.*?^version = "([^"]+)"', text)
         if match:
             versions[name] = match.group(1)
@@ -104,7 +104,7 @@ def write_cargo(version: str) -> None:
     WORKSPACE_CARGO.write_text(workspace_new, encoding="utf-8")
     if WORKSPACE_LOCK.exists():
         lock_text = WORKSPACE_LOCK.read_text(encoding="utf-8")
-        for name in ("pdftoall", "pdftoall-render"):
+        for name in ("page2bit-core", "page2bit-render", "page2bit-api", "page2bit-cli", "page2bit-platform", "page2bit-viewer"):
             lock_text = re.sub(
                 rf'(?ms)(^name = "{re.escape(name)}"\s*$.*?^version = ")[^"]+(")',
                 rf"\g<1>{version}\g<2>",

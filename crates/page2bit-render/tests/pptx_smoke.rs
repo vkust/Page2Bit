@@ -1,7 +1,7 @@
 use std::io::{Cursor, Read};
 
-use pdftoall_render::model::Document;
-use pdftoall_render::pptx::render_pptx_bytes;
+use page2bit_render::model::Document;
+use page2bit_render::pptx::render_pptx_bytes;
 
 fn zip_entries(bytes: Vec<u8>) -> Vec<(String, Vec<u8>)> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("zip archive");
@@ -135,14 +135,14 @@ fn long_table_splits_with_repeated_header_and_title_flag() {
     }
     let doc = Document {
         title: "Deck".to_string(),
-        pages: vec![pdftoall_render::model::Page {
+        pages: vec![page2bit_render::model::Page {
             number: 1,
             width: 595.0,
             height: 842.0,
-            blocks: vec![pdftoall_render::model::Block {
+            blocks: vec![page2bit_render::model::Block {
                 kind: "table".to_string(),
                 bbox: [30.0, 60.0, 560.0, 780.0],
-                table: Some(pdftoall_render::model::Table {
+                table: Some(page2bit_render::model::Table {
                     rows,
                     bbox: Some([30.0, 60.0, 560.0, 780.0]),
                     ..Default::default()

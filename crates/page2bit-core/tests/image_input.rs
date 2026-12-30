@@ -3,8 +3,8 @@
 use std::fs;
 
 use image::{ImageFormat, RgbImage, RgbaImage};
-use pdftoall::error::ErrorKind;
-use pdftoall::image_input::{
+use page2bit_core::error::ErrorKind;
+use page2bit_core::image_input::{
     image_as_pdf, image_page_count, image_to_document, image_to_pdf, is_image_file,
     is_supported_input_name, IMAGE_PAGE_HEIGHT, IMAGE_PAGE_WIDTH,
 };

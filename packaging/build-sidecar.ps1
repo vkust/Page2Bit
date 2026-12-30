@@ -35,7 +35,7 @@ if (Test-Path (Join-Path $root "Cargo.toml")) {
 Write-Host "== sidecar Rust pdftoall $version triple $Triple =="
 
 $cargo = Get-Command cargo -ErrorAction Stop
-& $cargo.Source build --release --locked -p pdftoall --bin pdftoall-api --target $Triple
+& $cargo.Source build --release --locked -p page2bit-core --bin pdftoall-api --target $Triple
 if ($LASTEXITCODE -ne 0) { throw "cargo build of pdftoall-api failed" }
 
 $targetBase = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }

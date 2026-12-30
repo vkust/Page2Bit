@@ -1,7 +1,7 @@
 use std::io::{Cursor, Read};
 
-use pdftoall_render::model::Document;
-use pdftoall_render::xlsx::render_xlsx_bytes;
+use page2bit_render::model::Document;
+use page2bit_render::xlsx::render_xlsx_bytes;
 
 fn zip_text(name: &str) -> String {
     let doc: Document =

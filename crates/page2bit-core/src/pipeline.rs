@@ -4,8 +4,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use pdftoall_render::model::{Document, Page};
-use pdftoall_render::{
+use page2bit_render::model::{Document, Page};
+use page2bit_render::{
     docx::render_docx_mode_bytes, markdown::render_markdown, pptx::render_pptx_bytes,
     xlsx::render_xlsx_bytes,
 };

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pdftoall", "crates/pdftoall-render"]
+members = ["crates/page2bit-core", "crates/page2bit-render"]
 exclude = ["desktop"]
 
 [workspace.package]

@@ -5,7 +5,7 @@ Compares DOCX (layout strict, flow reported unless --strict-flow), Markdown,
 XLSX (openpyxl) and PPTX (python-pptx) outputs for PDFs/images.
 
 Usage:
-    python crates/pdftoall/scripts/parity_check.py --rust-bin <pdftoall.exe> [files...]
+    python crates/page2bit-core/scripts/parity_check.py --rust-bin <pdftoall.exe> [files...]
 
 Without files it checks `samples/quarterly-review.pdf` and a generated PNG.
 Python outputs are rendered one format per call so Python-side mutations of a
