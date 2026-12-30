@@ -302,29 +302,29 @@ fn api_end_to_end() {
     assert_eq!(payload["engines"]["native"], true);
 
     for origin in [
-        "http://tauri.localhost",
-        "tauri://localhost",
+        "http://localhost",
+        "http://localhost:8766",
         "http://127.0.0.1:8766",
     ] {
         let response = http_request(addr, "GET", "/health", &[("Origin", origin)], &[]);
         assert_eq!(response.status, 200);
         assert_eq!(response.header("access-control-allow-origin"), Some(origin));
     }
-    let evil = http_request(
-        addr,
-        "GET",
-        "/health",
-        &[("Origin", "https://evil.example")],
-        &[],
-    );
-    assert_eq!(evil.status, 200);
-    assert!(evil.header("access-control-allow-origin").is_none());
+    for origin in [
+        "http://tauri.localhost",
+        "tauri://localhost",
+        "https://evil.example",
+    ] {
+        let rejected = http_request(addr, "GET", "/health", &[("Origin", origin)], &[]);
+        assert_eq!(rejected.status, 200);
+        assert!(rejected.header("access-control-allow-origin").is_none());
+    }
     let preflight = http_request(
         addr,
         "OPTIONS",
         "/convert",
         &[
-            ("Origin", "http://tauri.localhost"),
+            ("Origin", "http://localhost:8766"),
             ("Access-Control-Request-Method", "POST"),
         ],
         &[],
@@ -332,7 +332,7 @@ fn api_end_to_end() {
     assert_eq!(preflight.status, 200);
     assert_eq!(
         preflight.header("access-control-allow-origin"),
-        Some("http://tauri.localhost")
+        Some("http://localhost:8766")
     );
     assert!(preflight.header("access-control-allow-methods").is_some());
 

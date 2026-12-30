@@ -1,4 +1,4 @@
-"""Local HTTP API — the bridge a Tauri/Electron UI talks to.
+"""Local HTTP API for the PDF/image conversion service.
 
 Runs on 127.0.0.1 only by default: documents never leave the machine.
 
@@ -45,11 +45,11 @@ from .unidoc_pack import (
 )
 
 app = FastAPI(title="PdfToAll", version=__version__)
-# Desktop shell origins: Tauri serves the webview from tauri.localhost (Windows) or tauri://localhost
-# (macOS/Linux); a localhost dev/preview server is allowed too. Remote websites remain blocked.
+# Local loopback origins only: http://localhost[:port] and http://127.0.0.1[:port].
+# Remote websites remain blocked.
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?|tauri://localhost)$",
+    allow_origin_regex=r"^http://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_methods=["*"],
     allow_headers=["*"],
 )

@@ -40,6 +40,12 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked --workspace
+      - name: Reject WebView2/Tauri dependencies
+        run: |
+          if cargo tree --locked --workspace | grep -Eiq '(^| )(tauri|wry|webview2)'; then
+            echo "unexpected WebView2/Tauri dependency"
+            exit 1
+          fi
       - name: Release binary smoke (Linux)
         run: |
           cargo build --locked --release -p page2bit-cli --bin pdftoall

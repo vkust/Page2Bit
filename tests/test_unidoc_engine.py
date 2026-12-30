@@ -287,27 +287,6 @@ def test_adapter_exit2_maps_to_pdf_input_error(monkeypatch, sample_pdf, out_dir,
     assert "cannot read PDF: bad xref" in err and "Traceback" not in err
 
 
-def test_ui_humanizes_unidoc_errors():
-    root = Path(__file__).resolve().parents[1]
-    js = (root / "desktop/web/app.js").read_text(encoding="utf-8")
-    for needle in (
-        "unidoc engine binary not found",
-        "Движок распознавания UniDoc",
-        "автоматически",
-        "timed out",
-        "UNIDOC_TIMEOUT",
-        "fetch_models",
-        "OCR-модели UniDoc",
-        "PDF is password-protected",
-        "защищён паролем",
-        "cannot read PDF",
-        "cannot read image",
-        "unsupported input",
-        "повреждён",
-    ):
-        assert needle in js, needle
-
-
 def test_available_engines_reports_unidoc(monkeypatch):
     monkeypatch.setattr(engines, "_unidoc_bin", lambda: None)
     assert available_engines()["unidoc"] is False
@@ -345,7 +324,7 @@ def test_image_engine_unidoc_uses_original_path(monkeypatch, tmp_path):
     assert seen["path"] == str(png)
 
 
-def test_engine_registry_cli_and_ui_expose_unidoc(monkeypatch, capsys):
+def test_engine_registry_cli_exposes_unidoc(monkeypatch, capsys):
     from pdftoall.cli import main
 
     monkeypatch.setattr(engines, "_unidoc_bin", lambda: None)
@@ -353,9 +332,6 @@ def test_engine_registry_cli_and_ui_expose_unidoc(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "unidoc" in out and "not installed" in out
     assert "docling" not in out and "marker" not in out
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "desktop/web/index.html").read_text(encoding="utf-8")
-    assert 'id="engine-select"' not in html
 
 
 def test_cli_convert_unidoc_with_fake_binary(monkeypatch, sample_pdf, out_dir):

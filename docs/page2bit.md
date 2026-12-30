@@ -162,9 +162,10 @@ powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 `
 - **Ограничения OCR/конвертации:** распознавание и конвертация требуют UniDoc-пак; без него PDF
   открывается и рендерится (PDFium поставляется вместе с приложением), а OCR/конвертация
   предлагают установить пак. Качество OCR определяется UniDoc.
-- **Legacy-оболочка:** старая Tauri/WebView2-оболочка (`desktop/`) и Python-реализация пока
-  остаются в репозитории до Task 13 (удаление Tauri/WebView2 и перевод релизного workflow на
-  `packaging/build-page2bit.ps1`).
+- **Старая оболочка удалена:** Tauri/WebView2-оболочка (`desktop/`), `packaging/build-sidecar.ps1` и
+  Tauri-origin в CORS удалены в Task 13 (31.12.2026); релизный workflow собирает только Page2Bit через
+  `packaging/build-page2bit.ps1`. Python-реализация (`src/pdftoall`) и Rust-крейты `page2bit-cli`/`page2bit-api`
+  остаются как совместимый CLI/API и эталонные рендереры.
 
 ## Производительность (замеры на машине приёмки)
 
@@ -333,7 +334,109 @@ UniDoc, диалог отсутствия PDFium и две вкладки пос
   и время первой страницы проверены замерами; сама прокрутка — нет).
 
 Эти сценарии частично покрыты автотестами workspace (viewer/app, core, platform, cli), но не
-подтверждены ручным прогоном в рамках Task 12.
+подтверждены ручным прогоном в рамках Task 12 (и не выполнялись в Task 13 — см. ниже).
+
+## Отказ от WebView2/Tauri и финальная приёмка (Task 13, 31.12.2026)
+
+Tauri/WebView2-наследие удалено из репозитория и релиза; продуктовая UI — по-прежнему единственная
+нативная `egui/eframe` Page2Bit.
+
+**Удалено/изменено:**
+
+- удалены `desktop/` целиком (Tauri `src-tauri/`, JS-фронтенд `desktop/web/` с vendor, `package.json`/lock,
+  README, иконки, installer hooks — 56 tracked-файлов), `packaging/build-sidecar.ps1`, Python-тесты старого
+  JS-UI (`tests/test_ui_single_engine.py`, `tests/test_preview_modes.py`, 3 UI-wiring теста
+  `test_desktop_*`) и Tauri-специфичные тесты в `test_unidoc_engine.py`/`test_unidoc_pack.py`;
+- `Cargo.toml`: убран `exclude = ["desktop"]`; `.gitignore`: убрана секция Node/Tauri (оставлен `target/`);
+- `packaging/version.py`: удалены Tauri-части (`CARGO`/`TAURI_CONF`/`PACKAGE_JSON`/`cargo_version`/
+  `cargo_lock_version`/`json`); синхронизируются workspace `Cargo.toml`/`Cargo.lock` (`page2bit-*`),
+  `pyproject.toml` (dynamic version) и manpage; `--write` и `--check --tag 0.1.43` работают без `desktop/`;
+- CORS в `crates/page2bit-api/src/api.rs` и `src/pdftoall/api.py`: разрешены только
+  `http://localhost[:port]` и `http://127.0.0.1[:port]`; `http://tauri.localhost`, `tauri://localhost` и
+  внешние origin не получают `Access-Control-Allow-Origin` (тесты `crates/page2bit-api/tests/api.rs`,
+  `tests/test_api.py::test_cors_allows_localhost_only`);
+- `.github/workflows/release.yml`: job `desktop` (Node/npm/Tauri CLI/NSIS+MSI/`desktop-installers`) заменён
+  на job `page2bit` (`windows-latest`: checkout, setup-python 3.12 x64, Rust stable, установка NSIS при
+  отсутствии `makensis`, `pwsh -File packaging/build-page2bit.ps1 -Version "$env:GITHUB_REF_NAME".TrimStart("v")`,
+  артефакт `page2bit-package` с `dist/page2bit/Page2Bit_*_x64-setup.exe` и
+  `dist/page2bit/Page2Bit-*-windows-x64.zip`); `publish.needs: [linux, windows, page2bit]`;
+  `SHA256SUMS.txt` и GitHub Release включают Page2Bit-ассеты; jobs `linux`/`windows` совместимого CLI
+  остаются;
+- `.github/workflows/ci.yml`: в job `rust` добавлен guard
+  `cargo tree --locked --workspace | grep -Eiq '(^| )(tauri|wry|webview2)'` → `exit 1`;
+- новые статические проверки: `tests/test_page2bit_packaging.py` (7 тестов: отсутствие `desktop/`/
+  `build-sidecar.ps1`; `page2bit.nsi` содержит `integrate install`/`integrate uninstall`/`RMDir /r "$INSTDIR"`
+  и не содержит webview2/tauri; `version.py` без desktop/tauri; `release.yml` без tauri/desktop-installers,
+  с job `page2bit` и `build-page2bit.ps1`; `Cargo.lock` без `tauri*`/`wry`/`webview2*`; README/README.en
+  описывают Page2Bit и не содержат старых инструкций; guard в `ci.yml`);
+- обновлены `README.md`/`README.en.md`, `AGENTS.md`, `docs/rust_port.md`, `docs/footprint.md`,
+  `docs/licensing.md`, `packaging/WINDOWS-README.txt`.
+
+**Финальная пересборка (GNU-тулчейн, `CARGO_TARGET_DIR=%TEMP%\opencode\p2b-target`, NSIS 3.13):**
+
+```powershell
+powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis <NSIS-3.13>\makensis.exe
+```
+
+| Файл (`dist/page2bit/`) | Размер | SHA-256 |
+|---|---|---|
+| `Page2Bit-0.1.43-windows-x64.zip` | 15 292 698 Б | `fd6344a087658202446fb2662e48e12dcbc95b677e3e6df63b78989c4567b559` |
+| `Page2Bit_0.1.43_x64-setup.exe` | 10 628 148 Б | `c66c87bdb08db4fc6e1d274f1533f933a8c9af74130d1422b0f634f3a9e34d02` |
+| `stage/page2bit.exe` | 36 348 808 Б | `d886a90eebbabf9201790bb05301fdd25dae56002de712949f059be81e55e1ea` |
+| `stage/pdfium.dll` | 7 380 992 Б | `d42c452a4cf8ca19a87e9c659d4e05035be742c21696ac13431cf73ac1bbf14b` |
+| `stage/LICENSE` | 1 099 Б | `97084bcf72912f319d0676f46f3089af3f4b0c12bd000746643c28d0744082e9` |
+| `stage/THIRD_PARTY_LICENSES.txt` | 432 236 Б | `6fd22b66b3031f1594f8c5fbb11eb7ae787d3e248cf16a6814929baa806c3e59` |
+
+- Portable zip содержит ровно 4 записи в корне: `LICENSE` 1 099 Б, `page2bit.exe` 36 348 808 Б,
+  `pdfium.dll` 7 380 992 Б, `THIRD_PARTY_LICENSES.txt` 432 236 Б.
+- `cargo tree --locked --workspace | Select-String 'tauri|wry|webview2'` — пусто.
+- PE-импорты `stage/page2bit.exe` (`objdump -p … | Select-String 'DLL Name'`, GNU-сборка): 40 записей,
+  только системные DLL (`api-ms-win-*`, `KERNEL32`, `USER32`, `GDI32`, `SHELL32`, `ole32`, `ws2_32`,
+  `OPENGL32`, `dwmapi`, `combase`, `ntdll`, `crypt32`, `secur32`, `uxtheme`, `imm32`, `userenv`, `ncrypt`,
+  `bcryptprimitives`, `advapi32`); `WebView2Loader.dll` и каких-либо tauri/wry DLL нет.
+- `git grep -n -i -E 'tauri|webview2|wry' -- ':!docs' ':!tests' ':!README.md' ':!README.en.md' ':!AGENTS.md'
+  ':!Cargo.lock' ':!.github/workflows/ci.yml'` — совпадения только в negative-assertions CORS-теста
+  `crates/page2bit-api/tests/api.rs` (`http://tauri.localhost`, `tauri://localhost`); больше нигде.
+- `tests/test_page2bit_packaging.py` — 7 passed; `python packaging/version.py --check --tag 0.1.43` —
+  `version ok: 0.1.43`; `python packaging/version.py --write` не меняет содержимое (версия уже 0.1.43).
+
+**Чистая установка и запуск финальной сборки** (перед установкой `%LOCALAPPDATA%\Page2Bit` отсутствовал,
+старый `%LOCALAPPDATA%\PdfToAll` с UniDoc 0.2.8 не изменялся):
+
+- `Page2Bit_0.1.43_x64-setup.exe /S` → exit 0; установлены `page2bit.exe` (`d886a90e…`), `pdfium.dll`
+  (`d42c452a…`), `LICENSE` (`97084bcf…`), `THIRD_PARTY_LICENSES.txt` (`6fd22b66…`), `uninstall.exe`
+  53 532 Б (`6774fd90…`); ярлык `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Page2Bit.lnk`; ключ
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Page2Bit` (`DisplayVersion=0.1.43`,
+  `InstallLocation=C:\Users\vkust\AppData\Local\Page2Bit`); 45 verb'ов контекстного меню для 9 расширений.
+- Запуск `page2bit.exe samples\quarterly-review.pdf` с `PAGE2BIT_TRACE=1`: процесс жив; trace
+  `start 1798662147966`, `window 1798662148219` (+253 мс), `first_page 1798662148280` (+314 мс); в stderr
+  `migrated legacy UniDoc pack to C:\Users\vkust\AppData\Local\Page2Bit\unidoc`; создан
+  `%LOCALAPPDATA%\Page2Bit\unidoc\VERSION = 0.2.8` (19 файлов). Legacy-каталог
+  `%LOCALAPPDATA%\PdfToAll\unidoc` до/во время/после совпал по SHA-256 всех файлов (0 отличий).
+- Процессы WebView2: до запуска в системе работали 6 `msedgewebview2.exe` (PID 9436, 9880, 17700, 25604,
+  25772, 30740 — чужие виджеты/`SearchHost`); во время и после запуска — тот же набор PID, новых
+  процессов WebView2 не появилось; дочерние процессы `page2bit` — только `conhost.exe` (консоль
+  перенаправленного stderr), WebView2-детей нет. Закрытие окна штатное (`CloseMainWindow`).
+- CLI-смоук установленного exe: `page2bit.exe --version` → `page2bit 0.1.43`;
+  `page2bit.exe integrate status` → `installed`; `page2bit.exe convert samples\quarterly-review.pdf
+  -o <temp> -f md -e native` → exit 0, `quarterly-review.md` 2 868 Б, первая строка
+  `# Quarterly Operations Review`.
+
+**Удаление:** `%LOCALAPPDATA%\Page2Bit\uninstall.exe /S` → exit 0. Каталог `%LOCALAPPDATA%\Page2Bit`
+удалён полностью (вместе с мигрированным UniDoc-паком), ярлык удалён, ключи `Uninstall\Page2Bit` и
+`Software\Page2Bit` удалены, все 45 verb'ов контекстного меню удалены, процессов `page2bit` нет.
+Legacy `%LOCALAPPDATA%\PdfToAll\unidoc` не изменён (0 отличий SHA-256 по 19 файлам); новых WebView2-процессов
+не осталось. Временные каталоги конвертации удалены.
+
+**Итоговые проверки (31.12.2026):** `cargo fmt --all -- --check`, `cargo clippy --locked --workspace
+--all-targets -- -D warnings` — чисто; `cargo test --locked --workspace` — **235 passed** (как и до
+удаления оболочки; изменён только CORS-тест `api_end_to_end`); Python `pytest -q` — **231 passed,
+5 skipped** (236 collected; удалено 11 старых JS-UI/UI-wiring тестов); `ruff check src tests packaging`
+чистый; `packaging/version.py --check --tag 0.1.43` → `version ok: 0.1.43`.
+
+**Не выполнялось в Task 13:** интерактивные GUI-сценарии из списка Task 12 (кнопки, загрузка UniDoc-пака
+из UI, OCR-диалоги, сохранение/ошибки, контекстное меню кликом в Explorer, прокрутка) — они остаются
+ручными; Task 13 добавил только headless-проверки сборки/установки/запуска/удаления без WebView2.
 
 ## Проверка
 

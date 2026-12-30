@@ -48,7 +48,7 @@ def _build() -> argparse.ArgumentParser:
 
     sub.add_parser("engines", help="list engines and availability")
 
-    s = sub.add_parser("serve", help="run the local HTTP API for the desktop shell")
+    s = sub.add_parser("serve", help="run the local HTTP API")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--log-level", default="info")

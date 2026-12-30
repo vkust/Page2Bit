@@ -1,4 +1,4 @@
-"""In-memory background conversion jobs for the local API (Tauri/desktop shell).
+"""In-memory background conversion jobs for the local API.
 
 Jobs run in daemon threads and expose thread-safe snapshots with progress,
 stage, cancellation and a zip bundle of all produced files. The manager is

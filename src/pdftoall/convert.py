@@ -115,7 +115,7 @@ def parse(src: str, engine: str = "native") -> Document:
         if engine in ("auto", "docling", "marker"):
             selected = resolve_engine(engine, src)
             if not selected:
-                raise EngineError("UniDoc engine is not installed; it is downloaded automatically on application start")
+                raise EngineError("UniDoc engine is not installed; install the UniDoc pack in Page2Bit")
             engine = selected
         if engine == "unidoc":
             # The Rust engine decodes images itself (EXIF, multi-frame, A4 layout);

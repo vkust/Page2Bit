@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import zipfile
-from pathlib import Path
 
 import pytest
 from openpyxl import load_workbook
@@ -310,20 +309,6 @@ def test_pptx_table_split_threshold_keeps_14_rows_and_repeats_header():
     assert all(chunk[0] == ["Заголовок", "Значение"] for chunk in chunks)
     assert chunks[0][1][0] == "Строка 1"
     assert chunks[1][1][0] == "Строка 16"
-
-
-def test_desktop_pptx_preview_is_wired_before_text_fallback():
-    root = Path(__file__).resolve().parents[1]
-    app_js = (root / "desktop" / "web" / "app.js").read_text(encoding="utf-8")
-    preview_js = (root / "desktop" / "web" / "pptx-preview.js").read_text(encoding="utf-8")
-    styles_css = (root / "desktop" / "web" / "styles.css").read_text(encoding="utf-8")
-    assert "import { tryRenderPptxPreview } from './pptx-preview.js';" in app_js
-    assert app_js.index("tryRenderPptxPreview(bytes, container)") < app_js.index(
-        "window.fflate.unzipSync(data)"
-    )
-    assert "gridSpan" in preview_js and "rowSpan" in preview_js
-    assert 'vert270' in preview_js and "vertical-rl" in preview_js
-    assert "pptx-canvas" in styles_css and "pp-vtext" in styles_css
 
 
 def test_flow_numbered_lists_restart_per_list(tmp_path):

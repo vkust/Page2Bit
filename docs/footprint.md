@@ -13,7 +13,19 @@
 | + marker | +~3–4 ГБ | ~4 ГБ | surya layout 250 МБ + веса распознавания + torch |
 | + OCR (PaddleOCR PP-Structure) | +~1 ГБ | ~1.5 ГБ | инференс на CPU медленный, но работает |
 | PDF-Extract-Kit (все модели) | +15.1 ГБ | ~6 ГБ | не входит в поставку, только серверная сторона |
-| тулчейн сборки Tauri (Rust + node_modules + target/) | +~2.5 ГБ | — | только машина разработчика, в поставку не идёт |
+| сборка Page2Bit (Rust target + NSIS; Node.js/Tauri/WebView2 не нужны) | `page2bit.exe` 36,3 МБ + `pdfium.dll` 7,4 МБ в поставке; Cargo target — несколько ГБ (можно вынести в `CARGO_TARGET_DIR`) | — | только машина разработчика, в поставку идёт 4 файла |
+
+## Page2Bit — нативный просмотрщик (31.12.2026)
+
+- `page2bit.exe` (release, GNU x86_64, `egui/eframe` + `glow` + `pdfium-render`): **36 348 808 Б** (~34,7 MiB).
+- `pdfium.dll` (UniDoc 0.2.8, pinned): **7 380 992 Б** (~7,0 MiB) — поставляется рядом с exe.
+- `LICENSE` 1 099 Б, `THIRD_PARTY_LICENSES.txt` 432 236 Б (лицензии Rust-крейтов +
+  PDFium BSD-3-Clause, собирается `packaging/collect_rust_licenses.py`).
+- `Page2Bit_0.1.43_x64-setup.exe` (per-user NSIS): **10 628 148 Б** (~10,1 MiB);
+  `Page2Bit-0.1.43-windows-x64.zip` (portable, ровно 4 файла): **15 292 698 Б** (~14,6 MiB).
+- Сборка: Rust 1.100.1 (GNU или MSVC), Python 3 для сбора лицензий, NSIS 3. Node.js, Tauri и WebView2
+  не используются; `node_modules`/`src-tauri/target` отсутствуют, Cargo target (~несколько ГБ) можно держать
+  вне репозитория через `CARGO_TARGET_DIR`.
 
 ## Каким получается релизный установщик
 

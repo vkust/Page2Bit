@@ -8,7 +8,6 @@ members = [
     "crates/page2bit-platform",
     "crates/page2bit-viewer",
 ]
-exclude = ["desktop"]
 
 [workspace.package]
 version = "0.1.43"

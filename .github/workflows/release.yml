@@ -68,53 +68,36 @@ jobs:
           path: dist/packages/*.zip
           if-no-files-found: error
 
-  desktop:
+  page2bit:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-python@v5
         with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
+          python-version: "3.12"
+          architecture: x64
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build API sidecar (Rust)
-        shell: pwsh
-        run: pwsh -File packaging/build-sidecar.ps1 -Triple x86_64-pc-windows-msvc
-
-      - name: Install Tauri CLI
-        working-directory: desktop
-        run: npm ci
-
-      - name: Tag must match desktop version
+      - name: Install NSIS
         shell: pwsh
         run: |
-          $cargo = Get-Content desktop/src-tauri/Cargo.toml -Raw
-          $V = [regex]::Match($cargo, '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"').Groups[1].Value
-          $T = "$env:GITHUB_REF_NAME".TrimStart("v")
-          Write-Host "desktop=$V tag=$T"
-          if ($V -ne $T) { Write-Error "tag $T does not match Cargo.toml package version $V"; exit 1 }
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+          }
 
-      - name: Build NSIS installer
-        working-directory: desktop
-        run: npm run build
-
-      - name: Stage installers flat
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path desktop-installers | Out-Null
-          Copy-Item desktop/src-tauri/target/release/bundle/nsis/*.exe desktop-installers\
-          Copy-Item desktop/src-tauri/target/release/bundle/msi/*.msi desktop-installers\
+      - name: Build Page2Bit installer + portable zip
+        run: pwsh -File packaging/build-page2bit.ps1 -Version "$env:GITHUB_REF_NAME".TrimStart("v")
 
       - uses: actions/upload-artifact@v4
         with:
-          name: desktop-package
-          path: desktop-installers/*
+          name: page2bit-package
+          path: |
+            dist/page2bit/Page2Bit_*_x64-setup.exe
+            dist/page2bit/Page2Bit-*-windows-x64.zip
           if-no-files-found: error
 
   publish:
-    needs: [linux, windows, desktop]
+    needs: [linux, windows, page2bit]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

@@ -46,11 +46,73 @@ workspace: `page2bit-render`, `page2bit-core`, `page2bit-api`, `page2bit-cli`,
   контекстное меню, ограничения, производительность, приёмка), разделы Page2Bit в `README.md` /
   `README.en.md`.
 
-**Остаток (Task 13):** удалить старую Tauri/WebView2-оболочку `desktop/`, `packaging/build-sidecar.ps1`
-и Tauri-упоминания в релизном workflow/CI, перевести релизный workflow на
-`packaging/build-page2bit.ps1`, добавить `tests/test_page2bit_packaging.py` (проверка отсутствия
-Tauri/WebView2 в установщике/графе зависимостей и отсутствия `msedgewebview2.exe` на чистой
-установке) и обновить `AGENTS.md`.
+## Page2Bit и отказ от WebView2/Tauri (Task 12–13)
+
+**Task 13 (31.12.2026):** старая Tauri/WebView2-оболочка полностью удалена из репозитория и релиза.
+
+- Удалены `desktop/` целиком (Tauri `src-tauri/`, JS-фронтенд `desktop/web/` с vendor, `package.json`/lock,
+  README, иконки, installer hooks — 56 tracked-файлов), `packaging/build-sidecar.ps1`, Python-тесты
+  удалённого JS-UI (`tests/test_ui_single_engine.py`, `tests/test_preview_modes.py`), 3 UI-wiring теста
+  `test_desktop_*` и Tauri-специфичные тесты в `tests/test_unidoc_engine.py`/`tests/test_unidoc_pack.py`.
+- `Cargo.toml`: убран `exclude = ["desktop"]`; `.gitignore`: убрана секция Node/Tauri (оставлен `target/`).
+- `packaging/version.py`: каноническая версия по-прежнему в `src/pdftoall/__init__.py`; удалены Tauri-части
+  (`CARGO`/`TAURI_CONF`/`PACKAGE_JSON`/`cargo_version`/`cargo_lock_version`/`json`); остались проверка
+  `[workspace.package]`, `Cargo.lock` для `page2bit-*`, `pyproject.toml` dynamic version и manpage;
+  `--write`/`--check --tag 0.1.43` работают без `desktop/`.
+- CORS: `crates/page2bit-api/src/api.rs` и `src/pdftoall/api.py` разрешают только
+  `http://localhost[:port]` и `http://127.0.0.1[:port]`; `http://tauri.localhost`, `tauri://localhost` и
+  внешние origin отклоняются без `Access-Control-Allow-Origin` (Rust-тест `api_end_to_end` и Python-тест
+  `test_cors_allows_localhost_only`).
+- Релиз: `.github/workflows/release.yml` — job `desktop` (Node/npm/Tauri CLI/NSIS+MSI/`desktop-installers`)
+  заменён на job `page2bit` (`windows-latest`: checkout, Python 3.12 x64, Rust stable, установка NSIS при
+  отсутствии `makensis`, `pwsh -File packaging/build-page2bit.ps1 -Version "$env:GITHUB_REF_NAME".TrimStart("v")`,
+  артефакт `page2bit-package` с `dist/page2bit/Page2Bit_*_x64-setup.exe` и
+  `dist/page2bit/Page2Bit-*-windows-x64.zip`); `publish.needs: [linux, windows, page2bit]`;
+  `SHA256SUMS.txt` и GitHub Release включают Page2Bit-ассеты; jobs `linux`/`windows` совместимого CLI
+  остаются.
+- CI: в job `rust` добавлен guard `cargo tree --locked --workspace | grep -Eiq '(^| )(tauri|wry|webview2)'`
+  → ошибка «unexpected WebView2/Tauri dependency».
+- Статические проверки: `tests/test_page2bit_packaging.py` (7 тестов) — нет `desktop/`/`build-sidecar.ps1`;
+  `page2bit.nsi` содержит `integrate install`/`integrate uninstall`/`RMDir /r "$INSTDIR"` и не содержит
+  webview2/tauri; `version.py` без desktop/tauri; `release.yml` без tauri/desktop-installers и с job
+  `page2bit`/`build-page2bit.ps1`; `Cargo.lock` без пакетов `tauri*`/`wry`/`webview2*`; README/README.en
+  описывают Page2Bit и не содержат старых инструкций; guard в `ci.yml`.
+- Пересборка/приёмка Windows (31.12.2026, GNU, NSIS 3.13, `CARGO_TARGET_DIR=%TEMP%\opencode\p2b-target`):
+  `packaging/build-page2bit.ps1 -Version 0.1.43` → `Page2Bit-0.1.43-windows-x64.zip` 15 292 698 Б SHA-256
+  `fd6344a087658202446fb2662e48e12dcbc95b677e3e6df63b78989c4567b559` (ровно 4 файла: `page2bit.exe`
+  36 348 808 Б `d886a90e…`, `pdfium.dll` 7 380 992 Б `d42c452a…`, `LICENSE`, `THIRD_PARTY_LICENSES.txt`),
+  `Page2Bit_0.1.43_x64-setup.exe` 10 628 148 Б SHA-256
+  `c66c87bdb08db4fc6e1d274f1533f933a8c9af74130d1422b0f634f3a9e34d02`.
+- Нет WebView2/Tauri в поставке: `cargo tree --locked --workspace | Select-String 'tauri|wry|webview2'`
+  пусто; PE-импорты `page2bit.exe` (`objdump -p`, 40 DLL) — только системные DLL (KERNEL32/USER32/GDI32/
+  SHELL32/ole32/ws2_32/OPENGL32/dwmapi/…), без `WebView2Loader.dll`; `git grep -n -i -E 'tauri|webview2|wry'`
+  (кроме docs/tests/README/AGENTS/Cargo.lock/ci.yml) — только negative-assertions CORS-теста
+  `crates/page2bit-api/tests/api.rs`.
+- Чистая установка/запуск/удаление (31.12.2026): `Page2Bit_0.1.43_x64-setup.exe /S` → exit 0 (файлы
+  совпали по SHA, ярлык, ключ удаления, 45 verb'ов); запуск `page2bit.exe samples\quarterly-review.pdf` с
+  `PAGE2BIT_TRACE=1`: процесс жив, trace `start 1798662147966`, `window 1798662148219` (+253 мс),
+  `first_page 1798662148280` (+314 мс), stderr `migrated legacy UniDoc pack to
+  C:\Users\vkust\AppData\Local\Page2Bit\unidoc` (`VERSION=0.2.8`), legacy `%LOCALAPPDATA%\PdfToAll\unidoc`
+  не изменён (19 файлов, 0 отличий SHA-256 до/во время/после); новых процессов `msedgewebview2`
+  не появилось (те же 6 системных PID до/во время/после, новых 0; дочерние процессы `page2bit` — только
+  `conhost.exe`), закрытие штатное (`CloseMainWindow`). CLI: `page2bit.exe --version` → `page2bit 0.1.43`,
+  `integrate status` → `installed`, `page2bit.exe convert samples\quarterly-review.pdf -o <temp> -f md
+  -e native` → exit 0 (`quarterly-review.md` 2 868 Б, `# Quarterly Operations Review`).
+  `%LOCALAPPDATA%\Page2Bit\uninstall.exe /S` → exit 0: каталог `%LOCALAPPDATA%\Page2Bit`, ярлык, ключи
+  `Uninstall\Page2Bit`/`Software\Page2Bit` и все 45 verb'ов удалены, процессов `page2bit` нет, legacy
+  `%LOCALAPPDATA%\PdfToAll` не тронут (0 отличий).
+- Тесты: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` —
+  чисто; `cargo test --locked --workspace` — **235 passed** (до удаления оболочки тоже 235: изменился только
+  CORS-тест `api_end_to_end`); Python `pytest -q` — **231 passed, 5 skipped** (236 collected; удалено 11
+  старых JS-UI тестов: 3 `test_ui_single_engine`, 3 `test_preview_modes`, 1 `test_unidoc_engine`, 1
+  `test_unidoc_pack`, 3 UI-wiring в `test_formatting_detection`/`test_image_input`/`test_markdown`);
+  `ruff` чистый; `python packaging/version.py --check --tag 0.1.43` → `version ok: 0.1.43`;
+  `tests/test_page2bit_packaging.py` — 7 passed.
+- Интерактивные GUI-сценарии Task 12 (кнопки, установка пака из UI, OCR-диалоги, сохранение и т.п.) остаются
+  ручными и в Task 13 не выполнялись.
+
+**Исторические разделы ниже** (Tasks 1–11, старые отчёты про Tauri/WebView2/`desktop/` и JS-фронтенд)
+описывают уже удалённую оболочку и оставлены только как история.
 
 ## Сделано (пилот 1: Markdown + OCR flow)
 

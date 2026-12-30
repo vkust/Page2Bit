@@ -40,8 +40,8 @@ pub fn resolve_engine(name: &str, _src: &str) -> Result<String> {
         return Ok("unidoc".to_string());
     }
     Err(PdftoallError::engine(
-        "UniDoc engine is not installed; it is downloaded automatically when the \
-         desktop app starts, or set UNIDOC_ENGINE_BIN to the unidoc-engine binary",
+        "UniDoc engine is not installed; install the UniDoc pack in Page2Bit \
+         or set UNIDOC_ENGINE_BIN to the unidoc-engine binary",
     ))
 }
 

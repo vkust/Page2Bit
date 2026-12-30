@@ -4,6 +4,103 @@
 PdfToAll. Читай целиком перед первой правкой: здесь то, что уже проверено запуском, и то, что
 выглядит рабочим, но не проверено.
 
+## 31.12.2026 — Page2Bit: нативный Rust UI, отказ от WebView2/Tauri
+
+**Актуальное состояние.** Всё, что ниже в разделах от 29.12.2026 и раньше, — история; описания `desktop/`,
+`desktop/web/`, Tauri, WebView2, npm/Tauri CLI, MSI и JS-фронтенда относятся к **удалённой** оболочке и
+больше не актуальны. Продуктовая UI — единственный нативный просмотрщик **Page2Bit**.
+
+- **Крейты workspace:** `page2bit-render` (модель `Document` + рендеры DOCX/XLSX/PPTX/MD), `page2bit-core`
+  (конверсия, UniDoc-адаптер/пак, PDFium, `PageSet`, image-страницы, миграция legacy-пака),
+  `page2bit-api` (локальный HTTP API), `page2bit-cli` (совместимый CLI `pdftoall`/`page2bit`),
+  `page2bit-platform` (state dir, дочерние процессы, single-instance IPC, печать, контекстное меню Windows),
+  `page2bit-viewer` (egui/eframe UI + продуктовый бинарь `page2bit`, `--convert-to`).
+- **Page2Bit (`page2bit.exe`):** нативный Rust (`egui/eframe` + `glow`) + `pdfium.dll` рядом с exe; без
+  WebView2/Chromium/Tauri/Node.js. Просмотр PDF/сканов/изображений (миниатюры, зум, поворот, текстовый слой,
+  поиск), три типа выделения (страницы/область/текст), организация страниц (удалить/переместить/повернуть/
+  дублировать/вставить файлы/изображения/undo-redo) и сохранение нового PDF, экспорт страниц/области/текста,
+  OCR UniDoc (выбранные страницы или весь документ, кэш per-вкладка), конвертация выбранного/всего документа
+  в DOCX/XLSX/PPTX/MD, печать, single-instance IPC, контекстное меню Windows (9 расширений × 5 команд = 45
+  verb'ов), `--convert-to <fmt> <file>`. Все вызовы PDFium в GUI — в одном потоке `PdfWorker`; OCR/конвертация
+  — дочерним процессом `page2bit`.
+- **UniDoc-пак:** 0.2.8, pinned SHA-256, Windows x64; скачивается **только по явному действию** пользователя
+  в `%LOCALAPPDATA%\Page2Bit\unidoc` (не автоматически). При первом запуске GUI legacy-пак из
+  `%LOCALAPPDATA%\PdfToAll\unidoc` (если полный) мигрирует копированием; старый каталог не изменяется и не
+  удаляется. `pdfium.dll` (7 380 992 Б, SHA-256 `d42c452a…`) входит в поставку Page2Bit. Каталог состояния —
+  `%LOCALAPPDATA%\Page2Bit` (`PAGE2BIT_STATE_DIR` для override).
+- **Упаковка и установка:** `packaging/build-page2bit.ps1` (`-Version`, `-Makensis`, `-Triple`, `-OutputRoot`)
+  собирает release-бинарь `cargo build --release --locked -p page2bit-viewer --bin page2bit`, проверяет/
+  скачивает `pdfium.dll`, собирает `THIRD_PARTY_LICENSES.txt` (`packaging/collect_rust_licenses.py` + PDFium
+  BSD-3-Clause), делает portable zip из 4 файлов (`page2bit.exe`, `pdfium.dll`, `LICENSE`,
+  `THIRD_PARTY_LICENSES.txt`) и NSIS-установщик `packaging/page2bit.nsi` (per-user, `%LOCALAPPDATA%\Page2Bit`,
+  ярлык, ключ удаления, `page2bit.exe integrate install/uninstall`; деинсталлятор удаляет
+  `%LOCALAPPDATA%\Page2Bit` и **никогда** не трогает `%LOCALAPPDATA%\PdfToAll`). Выход по умолчанию —
+  `dist/page2bit/`. Требования сборки: Rust 1.100.1 (GNU или MSVC), Python 3 (сбор лицензий), NSIS 3
+  (`%LOCALAPPDATA%\tauri\NSIS-3.13\makensis.exe` на машине или `makensis` в PATH); Node.js/Tauri/WebView2
+  не нужны.
+- **Task 13 (31.12.2026) — полный отказ от WebView2/Tauri:**
+  - удалены `desktop/` целиком (56 tracked-файлов), `packaging/build-sidecar.ps1`, Python-тесты старого JS-UI
+    (`tests/test_ui_single_engine.py`, `tests/test_preview_modes.py`, 3 UI-wiring теста `test_desktop_*`) и
+    Tauri-тесты в `test_unidoc_engine.py`/`test_unidoc_pack.py`;
+  - `Cargo.toml` без `exclude = ["desktop"]`; `.gitignore` без секции Node/Tauri; `packaging/version.py`
+    синхронизирует только workspace `Cargo.toml`/`Cargo.lock` (`page2bit-*`), `pyproject.toml` dynamic version
+    и manpage (Tauri-части и `json` удалены);
+  - CORS (`crates/page2bit-api/src/api.rs`, `src/pdftoall/api.py`): только `http://localhost[:port]` и
+    `http://127.0.0.1[:port]`; `http://tauri.localhost`/`tauri://localhost`/внешние origin отклоняются;
+  - `.github/workflows/release.yml`: job `desktop` заменён на job `page2bit` (`windows-latest`, NSIS, запуск
+    `packaging/build-page2bit.ps1`, артефакт `page2bit-package`: `Page2Bit_*_x64-setup.exe` +
+    `Page2Bit-*-windows-x64.zip`); `publish.needs: [linux, windows, page2bit]`; jobs `linux`/`windows`
+    совместимого CLI остаются;
+  - `.github/workflows/ci.yml`: в job `rust` добавлен guard
+    `cargo tree --locked --workspace | grep -Eiq '(^| )(tauri|wry|webview2)'` → `exit 1`;
+  - добавлен `tests/test_page2bit_packaging.py` (7 статических проверок отсутствия WebView2/Tauri в
+    установщике, `version.py`, release.yml, `Cargo.lock`, README и наличии guard в CI); обновлены
+    `README.md`/`README.en.md`, `AGENTS.md`, `docs/rust_port.md`, `docs/footprint.md`, `docs/licensing.md`,
+    `docs/page2bit.md`, `packaging/WINDOWS-README.txt`.
+- **Приёмка Task 13 (Windows 11, 31.12.2026):** финальная пересборка
+  `powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"`
+  (GNU, `CARGO_TARGET_DIR=%TEMP%\opencode\p2b-target`) → `Page2Bit-0.1.43-windows-x64.zip` **15 292 698 Б**
+  SHA-256 `fd6344a087658202446fb2662e48e12dcbc95b677e3e6df63b78989c4567b559` (ровно 4 файла: `page2bit.exe`
+  36 348 808 Б `d886a90e…`, `pdfium.dll` 7 380 992 Б `d42c452a…`, `LICENSE` 1 099 Б,
+  `THIRD_PARTY_LICENSES.txt` 432 236 Б), `Page2Bit_0.1.43_x64-setup.exe` **10 628 148 Б** SHA-256
+  `c66c87bdb08db4fc6e1d274f1533f933a8c9af74130d1422b0f634f3a9e34d02`.
+  `cargo tree --locked --workspace | Select-String 'tauri|wry|webview2'` — пусто; PE-импорты
+  `page2bit.exe` (`objdump -p`, 40 DLL) — только системные DLL, без `WebView2Loader.dll`;
+  `git grep -n -i -E 'tauri|webview2|wry'` (кроме docs/tests/README/AGENTS/Cargo.lock/ci.yml) — только
+  negative-assertions в `crates/page2bit-api/tests/api.rs` (CORS-тест).
+  Чистая установка `/S` → exit 0 (файлы совпали по SHA, ярлык, ключ удаления, 45 verb'ов). Запуск
+  `page2bit.exe samples\quarterly-review.pdf` с `PAGE2BIT_TRACE=1`: процесс жив, trace `start 1798662147966`,
+  `window 1798662148219` (+253 мс), `first_page 1798662148280` (+314 мс), stderr
+  `migrated legacy UniDoc pack to C:\Users\vkust\AppData\Local\Page2Bit\unidoc` (`VERSION=0.2.8`);
+  legacy `%LOCALAPPDATA%\PdfToAll\unidoc` не изменён (19 файлов, 0 отличий SHA-256 до/во время/после);
+  новых процессов `msedgewebview2` нет (те же 6 системных PID до/во время/после, новых 0; дочерние процессы
+  `page2bit` — только `conhost.exe`), закрытие штатное. CLI: `--version` → `page2bit 0.1.43`,
+  `integrate status` → `installed`, `convert samples\quarterly-review.pdf -o <temp> -f md -e native` → exit 0
+  (`quarterly-review.md` 2 868 Б). `%LOCALAPPDATA%\Page2Bit\uninstall.exe /S` → exit 0: каталог, ярлык, ключи
+  `Uninstall\Page2Bit`/`Software\Page2Bit` и все 45 verb'ов удалены, процессов `page2bit` нет, legacy
+  `%LOCALAPPDATA%\PdfToAll` не тронут. Тесты: `cargo fmt --all -- --check`, `cargo clippy --locked
+  --workspace --all-targets -- -D warnings` чисто; `cargo test --locked --workspace` — **235 passed**;
+  Python `pytest -q` — **231 passed, 5 skipped** (236 collected; удалено 11 старых JS-UI тестов);
+  `ruff check src tests packaging` чисто; `python packaging/version.py --check --tag 0.1.43` → `version ok:
+  0.1.43`; `tests/test_page2bit_packaging.py` — 7 passed. Интерактивные GUI-сценарии Task 12 (кнопки,
+  установка пака из UI, OCR-диалоги, сохранение и т.п.) остаются ручными и не перепроверялись.
+- **Команды (актуальные, без `desktop/`):**
+  ```powershell
+  $env:Path = "$env:USERPROFILE\.cargo\bin;<mingw64>\bin;$env:Path"   # GNU-тулчейн + WinLibs
+  $env:CARGO_TARGET_DIR = "$env:TEMP\opencode\p2b-target"
+  cargo fmt --all -- --check
+  cargo clippy --locked --workspace --all-targets -- -D warnings
+  cargo test --locked --workspace
+  cargo build --release --locked -p page2bit-viewer --bin page2bit
+  powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis <makensis.exe>
+  # Python-эталон/CLI (в этом worktree venv .pth может указывать на другой checkout —
+  # проверяйте pdftoall.__file__ или задавайте PYTHONPATH=<worktree>\src):
+  $env:PYTHONPATH = (Join-Path $PWD 'src')
+  & "$env:USERPROFILE\.venvs\pdftoall\Scripts\python.exe" -m pytest -q
+  & "$env:USERPROFILE\.venvs\pdftoall\Scripts\python.exe" -m ruff check src tests packaging
+  & "$env:USERPROFILE\.venvs\pdftoall\Scripts\python.exe" packaging\version.py --check --tag 0.1.43
+  ```
+
 ## 29.12.2026 — случайные PDF из интернета: UniDoc 0.2.8 и PdfToAll 0.1.43
 
 **Корпус (скачан в `%TEMP%\\opencode\\random-pdfs`, не коммитился):**
@@ -908,8 +1005,11 @@ false. Uninstaller NSIS (`installer-hooks.nsh`, `NSIS_HOOK_PREUNINSTALL`) уда
 
 ## Что это за проект
 
-`pdftoall` — конвертер PDF и изображений → DOCX / XLSX / PPTX, работающий локально. CLI + локальный HTTP-сервис
-(FastAPI) + десктоп-оболочка на Tauri 2 (`desktop/`). Лицензия MIT, третьи стороны — см. `docs/licensing.md`.
+`pdftoall` — конвертер PDF и изображений → DOCX / XLSX / PPTX / Markdown, работающий локально. Нативный
+просмотрщик **Page2Bit** (Rust/egui + PDFium, `crates/page2bit-*`, бинарь `page2bit`) + совместимый
+Python CLI/API (`src/pdftoall`, локальный HTTP-сервис FastAPI) + Rust-крейты `page2bit-cli`/`page2bit-api`.
+Старая Tauri/WebView2-оболочка `desktop/` удалена 31.12.2026 (см. раздел выше). Лицензия MIT, третьи
+стороны — см. `docs/licensing.md`.
 
 Репозиторий: https://github.com/vkust/PdfToAll (публичный). Ветка `main`, релизы по тегам `v*`.
 Текущая версия `0.1.43` (UniDoc 0.2.8); релиз v0.1.36 опубликован с `.deb` (63 705 614 Б), `.rpm` (63 803 469 Б),
@@ -2112,29 +2212,36 @@ API marker, проверенное в версии 2.2.1:
 
 ## Как работать в этом репозитории
 
-```bash
-python3.12 -m venv .venv && . .venv/bin/activate    # на Debian/Ubuntu нужен python3.12-venv
-pip install -e ".[dev,api]"
-python -m pytest -q            # 104 теста: 103 проходят, 1 skip без LibreOffice/soffice; ~13 с
-python -m ruff check src tests packaging benchmarks
-python packaging/version.py --check  # единый источник версии
-
-# нейродвижки: ~1,4 ГБ зависимостей + ~0,6 ГБ моделей HF + ~0,1 ГБ моделей EasyOCR
-pip install -e ".[docling,marker]" "transformers>=4.45,<5.18"
-
-# сборка пакетов (нужны pyinstaller, nfpm, binutils)
-bash packaging/build-linux.sh 0.1.1
-```
-
-На Windows venv лежит вне репозитория, команды те же; для сборки нужна отдельная чистая venv (см. ниже), потому
-что PyInstaller из dev-venv с docling/marker затягивает torch:
+Актуальные команды (Page2Bit и Python-эталон; всё про `desktop/`/Tauri ниже — история удалённой оболочки):
 
 ```powershell
+# Page2Bit: нативный Rust-просмотрщик (основной продукт)
+$env:Path = "$env:USERPROFILE\.cargo\bin;<mingw64>\bin;$env:Path"
+$env:CARGO_TARGET_DIR = "$env:TEMP\opencode\p2b-target"
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo build --release --locked -p page2bit-viewer --bin page2bit
+powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis <makensis.exe>
+
+# Python-эталон/совместимый CLI/API (в этом worktree venv .pth может указывать на другой checkout,
+# поэтому задавайте PYTHONPATH=<worktree>\src; проверяйте pdftoall.__file__)
 $py = "$env:USERPROFILE\.venvs\pdftoall\Scripts\python.exe"
-& $py -m pytest
-& $py -m ruff check src tests
-& "$env:USERPROFILE\.venvs\pdftoall\Scripts\pdftoall.exe" convert samples\quarterly-review.pdf -o out
+$env:PYTHONPATH = (Join-Path $PWD 'src')
+& $py -m pytest -q                    # 231 passed, 5 skipped (236 collected)
+& $py -m ruff check src tests packaging
+& $py packaging\version.py --check --tag 0.1.43
 ```
+
+```bash
+# Linux-совместимые CLI-пакеты (deb/rpm/tar.gz) — нужны nfpm, binutils
+bash packaging/build-linux.sh 0.1.43
+```
+
+На Windows venv лежит вне репозитория; для сборки Python-совместимого `pdftoall` нужна отдельная чистая
+venv (см. ниже), потому что PyInstaller не должен затягивать тяжёлые пакеты. Устаревшие инструкции про
+`desktop/`, Tauri CLI, npm и `docling/marker` из исторических разделов ниже не применять: `desktop/` удалён,
+docling/marker удалены из продукта.
 
 Конвенции: тест обязан открыть результат и проверить содержимое; комментарии объясняют «почему», а не
 «что»; в README/docs — русский как основной, `README.en.md` — английский дубль.
@@ -2148,8 +2255,9 @@ $py = "$env:USERPROFILE\.venvs\pdftoall\Scripts\python.exe"
 - Python 3.12.10 — `winget install -e --id Python.Python.3.12 --scope user`; лежит в
   `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`.
 - venv — `C:\Users\vkust\.venvs\pdftoall`, 1,66 ГБ. **Намеренно вне папки Yandex.Disk:** репозиторий синхронизируется
-  с облаком, и тысячи файлов venv ушли бы в синхронизацию. То же касается `node_modules` и `target/` для Tauri:
-  держите их вне папки репозитория или исключите из синхронизации.
+  с облаком, и тысячи файлов venv ушли бы в синхронизацию. То же касается Cargo `target/` (Page2Bit; `desktop/`
+  и `node_modules` удалены 31.12.2026): держите его вне папки репозитория (`CARGO_TARGET_DIR`) или исключите
+  из синхронизации.
 - Отдельная чистая venv для сборки — `C:\Users\vkust\.venvs\pdftoall-build` (0,09 ГБ, только runtime + pyinstaller,
   без torch/docling/marker). Собирать из `pdftoall` нельзя: PyInstaller затянет нейросетевые пакеты (см. грабли).
 - В venv стоят `pip install -e ".[dev,api,docling,marker]"`, `easyocr` 1.7.2, `pyinstaller` и закреплён

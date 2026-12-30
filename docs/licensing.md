@@ -16,7 +16,11 @@
 | pypdf | BSD-3 | число страниц, метаданные, позже склейка/разрезание PDF |
 | FastAPI / Starlette | MIT / BSD-3 | локальный API |
 | reportlab | BSD | только тестовые фикстуры |
-| PDFium (`pdfium.dll`, UniDoc 0.2.8) | BSD-3-Clause | рендер PDF в Page2Bit; DLL кладётся рядом с `page2bit.exe`, текст лицензии PDFium дописывается в `THIRD_PARTY_LICENSES.txt` (вместе с лицензиями Rust-крейтов от `packaging/collect_rust_licenses.py`) |
+| PDFium (`pdfium.dll`, UniDoc 0.2.8) | BSD-3-Clause | рендер PDF в Page2Bit; DLL кладётся рядом с `page2bit.exe`, текст лицензии PDFium дописывается в `THIRD_PARTY_LICENSES.txt` |
+| Rust-крейты Page2Bit (`page2bit-render/core/api/cli/platform/viewer`, `egui/eframe`, `glow`, `pdfium-render`, `image`, `rfd`, `arboard`, `zip`, `sha2`, `tempfile`, `winreg`, `uuid`, `serde` и транзитивные зависимости) | MIT / Apache-2.0 / BSD-3-Clause / ISC / Zlib / MPL-2.0 / Unicode-3.0 и др. | лицензии всех достижимых крейтов собирает `packaging/collect_rust_licenses.py` в `THIRD_PARTY_LICENSES.txt` (детерминированно, без timestamp'ов); в portable zip и NSIS-установщик Page2Bit входят `LICENSE` и `THIRD_PARTY_LICENSES.txt` вместе с PDFium BSD-3-Clause |
+
+WebView2, Chromium, Tauri и HTML/JS-фронтенд в поставку Page2Bit не входят (удалены в Task 13);
+`page2bit.exe` импортирует только системные DLL Windows (проверено `objdump -p`).
 
 ## Опциональные движки
 

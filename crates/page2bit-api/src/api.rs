@@ -1,8 +1,8 @@
 //! Local HTTP API compatible with `src/pdftoall/api.py`.
 //!
 //! Runs on 127.0.0.1 only: documents never leave the machine. Small
-//! dependency-free HTTP/1.1 server (one request per connection) so the Tauri
-//! sidecar can be a single Rust binary.
+//! dependency-free HTTP/1.1 server (one request per connection) in a single
+//! Rust binary.
 
 use std::collections::HashMap;
 use std::fs;
@@ -811,14 +811,7 @@ fn reason_phrase(status: u16) -> &'static str {
 }
 
 fn origin_allowed(origin: &str) -> bool {
-    if origin == "tauri://localhost" {
-        return true;
-    }
-    let rest = if let Some(rest) = origin.strip_prefix("http://") {
-        rest
-    } else if let Some(rest) = origin.strip_prefix("https://") {
-        rest
-    } else {
+    let Some(rest) = origin.strip_prefix("http://") else {
         return false;
     };
     if rest.contains('/') || rest.contains('@') || rest.contains(' ') {
@@ -831,7 +824,7 @@ fn origin_allowed(origin: &str) -> bool {
         ),
         None => (rest, true),
     };
-    port_ok && matches!(host, "localhost" | "127.0.0.1" | "tauri.localhost")
+    port_ok && matches!(host, "localhost" | "127.0.0.1")
 }
 
 fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Request>> {

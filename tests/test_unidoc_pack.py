@@ -539,14 +539,3 @@ def test_status_install_available_follows_pinned_sha(monkeypatch, tmp_path):
     status = pack.unidoc_status()
     assert status["install_available"] is False
     assert "invalid UniDoc pack SHA-256" in status["error"]
-
-
-def test_nsis_uninstall_hook_removes_engine_and_unidoc_packs():
-    root = Path(__file__).resolve().parent.parent
-    hook = (root / "desktop/src-tauri/installer-hooks.nsh").read_text(encoding="utf-8")
-    assert "!macro NSIS_HOOK_PREUNINSTALL" in hook
-    assert "!macroend" in hook
-    assert 'RMDir /r "$LOCALAPPDATA\\PdfToAll\\engines"' in hook
-    assert 'RMDir /r "$LOCALAPPDATA\\PdfToAll\\unidoc"' in hook
-    conf = (root / "desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8")
-    assert '"installerHooks": "installer-hooks.nsh"' in conf

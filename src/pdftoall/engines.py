@@ -2,7 +2,7 @@
 
 UniDoc (Rust, MIT) is the only product parser/OCR engine. `native` is retained
 as an explicit diagnostic/test parser only: it is never selected by `auto` or
-offered in the desktop UI. Third-party docling/marker adapters were removed.
+offered in the Page2Bit UI. Third-party docling/marker adapters were removed.
 Nothing here downloads models at import time.
 """
 
@@ -73,8 +73,8 @@ def resolve_engine(name: str, src: str) -> str:
     """Resolve an engine name.
 
     `auto` always selects UniDoc (digital PDFs, multi-column documents, scans
-    and images). Missing UniDoc is an explicit error: the desktop app downloads
-    it automatically, and tests/dev can point `UNIDOC_ENGINE_BIN` at a binary.
+    and images). Missing UniDoc is an explicit error: install the pack in
+    Page2Bit, or tests/dev can point `UNIDOC_ENGINE_BIN` at a binary.
     `docling`/`marker` were removed. `native` stays available only when named
     explicitly for diagnostics/tests.
     """
@@ -85,8 +85,8 @@ def resolve_engine(name: str, src: str) -> str:
     if available_engines().get("unidoc"):
         return "unidoc"
     raise EngineError(
-        "UniDoc engine is not installed; it is downloaded automatically when the "
-        "desktop app starts, or set UNIDOC_ENGINE_BIN to the unidoc-engine binary"
+        "UniDoc engine is not installed; install the UniDoc pack in Page2Bit "
+        "or set UNIDOC_ENGINE_BIN to the unidoc-engine binary"
     )
 
 
@@ -404,8 +404,8 @@ def _parse_unidoc(path: str) -> Document:
     binary = _unidoc_bin()
     if not binary:
         raise EngineError(
-            "unidoc engine binary not found: it is downloaded automatically when the "
-            "desktop app starts; set UNIDOC_ENGINE_BIN to override"
+            "unidoc engine binary not found: install the UniDoc pack in Page2Bit "
+            "or set UNIDOC_ENGINE_BIN to override"
         )
     timeout = _unidoc_timeout()
     cmd = [binary, "parse", path, "--json"]
@@ -464,7 +464,7 @@ ENGINES: dict[str, EngineInfo] = {
         label="UniDoc (Rust)",
         license="MIT",
         kind="hybrid",
-        notes="Product engine: digital PDFs, scans and images with compact ONNX OCR; installed/updated automatically by the desktop app.",
+        notes="Product engine: digital PDFs, scans and images with compact ONNX OCR; the pack is installed from Page2Bit on explicit user action.",
         parse=_parse_unidoc,
     ),
 }

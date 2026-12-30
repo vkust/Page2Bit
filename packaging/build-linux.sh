@@ -35,7 +35,7 @@ case "$VERSION_TEXT" in
 esac
 "$BIN" info docs/desktop.png >/dev/null
 # `-e native` embeds the image without needing the UniDoc engine pack; PDFs
-# and OCR use UniDoc, which the desktop app downloads automatically.
+# and OCR use UniDoc (install the pack in Page2Bit or provide UNIDOC_ENGINE_BIN).
 "$BIN" convert docs/desktop.png -e native -o "$BUILD/smoke"
 for fmt in docx pptx xlsx md; do
   test -s "$BUILD/smoke/desktop.$fmt"

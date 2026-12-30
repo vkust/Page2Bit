@@ -12,14 +12,8 @@ dist/
 .pytest_cache/
 .ruff_cache/
 
-# Node / Tauri (desktop shell)
-node_modules/
+# Rust build output
 target/
-src-tauri/target/
-dist-desktop/
-desktop/src-tauri/gen/
-desktop/src-tauri/target/
-desktop/src-tauri/binaries/
 
 # Artefacts produced while testing
 samples/out/

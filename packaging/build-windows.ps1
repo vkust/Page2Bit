@@ -59,7 +59,7 @@ if ($LASTEXITCODE -ne 0) { throw "binary cannot inspect an image" }
 $smoke = Join-Path $buildDir "smoke"
 New-Item -ItemType Directory -Force -Path $smoke | Out-Null
 # `-e native` embeds the image without needing the UniDoc engine pack; PDFs
-# and OCR use UniDoc, which the desktop app downloads automatically.
+# and OCR use UniDoc (install the pack in Page2Bit or provide UNIDOC_ENGINE_BIN).
 & $exe convert docs/desktop.png -e native -o $smoke
 if ($LASTEXITCODE -ne 0) { throw "native binary cannot convert an image" }
 foreach ($fmt in @("docx", "pptx", "xlsx", "md")) {

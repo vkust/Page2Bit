@@ -249,17 +249,3 @@ def test_render_markdown_image_input_embeds_picture(tmp_path):
     encoded = text.split("base64,", 1)[1].split(")", 1)[0]
     assert base64.b64decode(encoded) == data
     assert len(doc.pages) == 1
-
-
-def test_desktop_markdown_preview_wiring():
-    root = Path(__file__).resolve().parents[1]
-    app_js = (root / "desktop" / "web" / "app.js").read_text(encoding="utf-8")
-    html = (root / "desktop" / "web" / "index.html").read_text(encoding="utf-8")
-    preview_js = (root / "desktop" / "web" / "markdown-preview.js").read_text(encoding="utf-8")
-    styles = (root / "desktop" / "web" / "styles.css").read_text(encoding="utf-8")
-    assert "const FORMATS = ['docx', 'xlsx', 'pptx', 'md'];" in app_js
-    assert "renderMarkdownPreview" in app_js and "md: 'text/markdown;charset=utf-8'" in app_js
-    assert 'id="fmt-md"' in html and ">MD</span>" in html
-    assert "export function renderMarkdownPreview" in preview_js
-    assert "sanitizeFragment" in preview_js and "parseInlineMarkdown" in preview_js
-    assert ".md-preview" in styles and ".md-page-break" in styles

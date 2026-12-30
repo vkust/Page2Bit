@@ -254,17 +254,3 @@ def test_libreoffice_bridge_wraps_image_into_temp_pdf(tmp_path, monkeypatch):
     out = convert_with_libreoffice(str(png), "docx", str(tmp_path / "out"))
     assert Path(out) == tmp_path / "out" / "photo.docx"
     assert seen["pdf"] == "photo.pdf"
-
-
-def test_desktop_image_input_wiring():
-    root = Path(__file__).resolve().parents[1]
-    html = (root / "desktop" / "web" / "index.html").read_text(encoding="utf-8")
-    app_js = (root / "desktop" / "web" / "app.js").read_text(encoding="utf-8")
-    xlsx_js = (root / "desktop" / "web" / "xlsx-preview.js").read_text(encoding="utf-8")
-    layout_js = (root / "desktop" / "web" / "layout-preview.js").read_text(encoding="utf-8")
-    assert 'image/png' in html and '.webp' in html and '.tiff' in html
-    assert 'accept="application/pdf,.pdf,image/png' in html
-    for marker in ("isImageFile", "isSupportedFile", "renderImagePreview", "renderSourcePreview"):
-        assert marker in app_js
-    assert "parseSheetImages" in xlsx_js and "xlsx-sheet-image" in xlsx_js
-    assert "hasText === false && /wp:anchor/" in layout_js

@@ -632,8 +632,8 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> std::io::Result<
 pub fn parse_unidoc(path: &str) -> Result<Document> {
     let binary = unidoc_bin().ok_or_else(|| {
         PdftoallError::engine(
-            "unidoc engine binary not found: it is downloaded automatically when the \
-             desktop app starts; set UNIDOC_ENGINE_BIN to override",
+            "unidoc engine binary not found: install the UniDoc pack in Page2Bit \
+             or set UNIDOC_ENGINE_BIN to override",
         )
     })?;
     let timeout = unidoc_timeout();
