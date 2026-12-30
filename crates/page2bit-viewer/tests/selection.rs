@@ -1,4 +1,4 @@
-use page2bit_viewer::selection::PageSelection;
+use page2bit_viewer::selection::{moved_index, PageSelection};
 
 fn indices(selection: &PageSelection) -> Vec<usize> {
     selection.selected().iter().copied().collect()
@@ -194,4 +194,28 @@ fn after_move_is_a_no_op_for_same_or_extreme_indices() {
     assert_eq!(indices(&selection), vec![1]);
     selection.click(1, false, true);
     assert_eq!(indices(&selection), vec![1]);
+}
+
+#[test]
+fn moved_index_maps_indices_for_single_page_moves() {
+    // Moving page 1 -> 3 in a 5-page document: [0,1,2,3,4] -> [0,2,3,1,4],
+    // so old index -> new index is 0->0, 1->3, 2->1, 3->2, 4->4.
+    let forward = [0usize, 3, 1, 2, 4];
+    for (old, expected) in forward.into_iter().enumerate() {
+        assert_eq!(moved_index(1, 3, old), expected, "forward old={old}");
+    }
+    // Moving page 3 -> 1: [0,1,2,3,4] -> [0,3,1,2,4],
+    // so old index -> new index is 0->0, 1->2, 2->3, 3->1, 4->4.
+    let backward = [0usize, 2, 3, 1, 4];
+    for (old, expected) in backward.into_iter().enumerate() {
+        assert_eq!(moved_index(3, 1, old), expected, "backward old={old}");
+    }
+    // from == to is the identity.
+    for index in 0..5 {
+        assert_eq!(moved_index(2, 2, index), index);
+    }
+    // Extreme/unusual indices never panic or overflow.
+    assert_eq!(moved_index(usize::MAX, 0, 0), 1);
+    assert_eq!(moved_index(0, usize::MAX, 0), usize::MAX);
+    assert_eq!(moved_index(0, usize::MAX, 5), 4);
 }

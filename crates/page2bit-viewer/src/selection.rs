@@ -5,6 +5,22 @@
 
 use std::collections::BTreeSet;
 
+/// Index mapping for a single-page move `from -> to` (`PageSet::move_page`
+/// semantics): the moved page lands at `to` and pages strictly between `from`
+/// and `to` shift by one. Shared by selection/anchor tracking and the
+/// current-page adjustment after a reorder.
+pub fn moved_index(from: usize, to: usize, index: usize) -> usize {
+    if index == from {
+        to
+    } else if from < to && index > from && index <= to {
+        index - 1
+    } else if from > to && index >= to && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageSelection {
     selected: BTreeSet<usize>,
@@ -94,18 +110,11 @@ impl PageSelection {
         if from == to {
             return;
         }
-        let moved = |index: usize| -> usize {
-            if index == from {
-                to
-            } else if from < to && index > from && index <= to {
-                index - 1
-            } else if from > to && index >= to && index < from {
-                index + 1
-            } else {
-                index
-            }
-        };
-        self.selected = self.selected.iter().map(|&index| moved(index)).collect();
-        self.anchor = self.anchor.map(moved);
+        self.selected = self
+            .selected
+            .iter()
+            .map(|&index| moved_index(from, to, index))
+            .collect();
+        self.anchor = self.anchor.map(|anchor| moved_index(from, to, anchor));
     }
 }

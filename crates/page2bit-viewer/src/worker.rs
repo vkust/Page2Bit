@@ -146,7 +146,10 @@ pub fn rerender_allowed(response_generation: u64, current_generation: u64) -> bo
     response_generation == current_generation
 }
 
-fn same_file_path(a: &Path, b: &Path) -> bool {
+/// Path equality with a canonicalize fallback, so the worker's destination
+/// cache eviction and the app's source-reload matching agree on relative paths,
+/// `.` segments and symlinks.
+pub fn same_file_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }

@@ -6,7 +6,7 @@ use page2bit_core::page_set::{save_plan, PageSet, SourceKind};
 use page2bit_core::pdf_view::PageText;
 use page2bit_viewer::view::displayed_size_pt;
 use page2bit_viewer::worker::{
-    rerender_allowed, PdfWorker, WorkerCommand, WorkerEvent, WorkerPage,
+    rerender_allowed, same_file_path, PdfWorker, WorkerCommand, WorkerEvent, WorkerPage,
 };
 
 /// PDFium is a process-wide global in the core crate; serialize tests that
@@ -49,6 +49,32 @@ fn rerender_allowed_matches_generation() {
     assert!(rerender_allowed(7, 7));
     assert!(!rerender_allowed(6, 7));
     assert!(!rerender_allowed(8, 7));
+}
+
+#[test]
+fn same_file_path_matches_equal_and_canonical_equivalent_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("doc.pdf");
+    std::fs::write(&file, b"x").unwrap();
+    let other = temp.path().join("other.pdf");
+    std::fs::write(&other, b"y").unwrap();
+
+    // Exact equality (including non-existent paths).
+    assert!(same_file_path(&file, &file));
+    assert!(same_file_path(
+        Path::new("missing/a.pdf"),
+        Path::new("missing/a.pdf")
+    ));
+    // Canonicalize fallback: an explicit `.` segment resolves to the same file.
+    let dotted = PathBuf::from(format!("{}/./doc.pdf", temp.path().display()));
+    assert!(same_file_path(&dotted, &file));
+    // Different files and one missing path are not equal.
+    assert!(!same_file_path(&file, &other));
+    assert!(!same_file_path(
+        Path::new("missing/a.pdf"),
+        Path::new("missing/b.pdf")
+    ));
+    assert!(!same_file_path(&file, Path::new("missing/a.pdf")));
 }
 
 #[test]

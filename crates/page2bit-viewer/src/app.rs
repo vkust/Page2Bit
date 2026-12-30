@@ -15,6 +15,7 @@ use egui::{
 use page2bit_core::page_set::{save_plan, PageId, SavePlan, SourceInfo};
 use page2bit_core::pdf_view::RenderedPage;
 use page2bit_viewer::cache::CacheKey;
+use page2bit_viewer::selection::moved_index;
 use page2bit_viewer::thumbnails::{
     fit_thumbnail_size, reorder_destination, thumbnail_cache_key, THUMBNAIL_CELL_HEIGHT,
     THUMBNAIL_HEIGHT_PX, THUMBNAIL_IMAGE_BOX_HEIGHT, THUMBNAIL_LABEL_HEIGHT,
@@ -24,7 +25,7 @@ use page2bit_viewer::view::{
     FitMode, PIXELS_PER_POINT,
 };
 use page2bit_viewer::worker::{
-    rerender_allowed, PdfWorker, WorkerCommand, WorkerEvent, WorkerPage,
+    rerender_allowed, same_file_path, PdfWorker, WorkerCommand, WorkerEvent, WorkerPage,
 };
 
 use crate::tab::{
@@ -372,6 +373,21 @@ impl Page2BitApp {
         })
     }
 
+    /// True while the active tab has a save in flight. Page-edit actions are
+    /// refused during that window so an in-flight `WritePdf` plan can never be
+    /// marked clean after the session moved on without those edits.
+    fn reject_edit_while_saving(&mut self) -> bool {
+        let saving = self.close_window_after_saves
+            || self
+                .tabs
+                .get(self.active)
+                .is_some_and(|tab| self.saving_in_flight(tab.id));
+        if saving {
+            self.notice = Some("Идёт сохранение PDF — дождитесь завершения".to_string());
+        }
+        saving
+    }
+
     fn goto_page(&mut self, index: usize) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             let count = tab.session.page_count();
@@ -501,6 +517,9 @@ impl Page2BitApp {
     }
 
     fn delete_selected(&mut self) {
+        if self.reject_edit_while_saving() {
+            return;
+        }
         let outcome: Result<Option<usize>, String> = (|| {
             let Some(tab) = self.tabs.get_mut(self.active) else {
                 return Ok(None);
@@ -554,6 +573,9 @@ impl Page2BitApp {
     }
 
     fn rotate_selected_pages(&mut self, delta: i32) {
+        if self.reject_edit_while_saving() {
+            return;
+        }
         let outcome: Result<Option<usize>, String> = (|| {
             let Some(tab) = self.tabs.get_mut(self.active) else {
                 return Ok(None);
@@ -593,6 +615,9 @@ impl Page2BitApp {
     }
 
     fn duplicate_selected(&mut self) {
+        if self.reject_edit_while_saving() {
+            return;
+        }
         let outcome: Result<Option<usize>, String> = (|| {
             let Some(tab) = self.tabs.get_mut(self.active) else {
                 return Ok(None);
@@ -645,6 +670,9 @@ impl Page2BitApp {
     /// Selection is cleared; page textures whose page disappeared or changed
     /// rotation are invalidated; surviving textures remain cached.
     fn history_step(&mut self, redo: bool) {
+        if self.reject_edit_while_saving() {
+            return;
+        }
         let changed = (|| {
             let Some(tab) = self.tabs.get_mut(self.active) else {
                 return false;
@@ -699,6 +727,9 @@ impl Page2BitApp {
     }
 
     fn move_selected_page(&mut self, from: usize, to: usize) {
+        if self.reject_edit_while_saving() {
+            return;
+        }
         let outcome: Result<(), String> = (|| {
             let Some(tab) = self.tabs.get_mut(self.active) else {
                 return Ok(());
@@ -847,6 +878,9 @@ impl Page2BitApp {
     }
 
     fn open_insert_dialog(&mut self, mode: FileInsertMode) {
+        if self.reject_edit_while_saving() {
+            return;
+        }
         let index = self.active;
         if index >= self.tabs.len() {
             return;
@@ -897,11 +931,18 @@ impl Page2BitApp {
                 continue;
             }
             let tab_id = self.insert_batches[index].tab_id;
-            let ready = self
-                .find_tab_index(tab_id)
-                .is_some_and(|tab_index| self.tabs[tab_index].loading_probe.is_none());
-            if !ready {
+            let Some(tab_index) = self.find_tab_index(tab_id) else {
                 self.insert_batches.remove(index);
+                continue;
+            };
+            // Wait while the tab is loading/reloading or saving (or a
+            // save-all-and-close is pending): an insert must not race an
+            // in-flight save plan, a source reload or the pending close.
+            if self.tabs[tab_index].loading_probe.is_some()
+                || self.saving_in_flight(tab_id)
+                || self.close_window_after_saves
+            {
+                index += 1;
                 continue;
             }
             let Some(path) = self.insert_batches[index].remaining.pop_front() else {
@@ -943,11 +984,19 @@ impl Page2BitApp {
                 ));
             }
             Ok(info) => {
-                let ready = self
-                    .find_tab_index(pending.tab_id)
-                    .is_some_and(|tab_index| self.tabs[tab_index].loading_probe.is_none());
-                if !ready {
+                let tab_index = self.find_tab_index(pending.tab_id);
+                let tab_busy = tab_index.is_some_and(|index| {
+                    self.tabs[index].loading_probe.is_some()
+                        || self.saving_in_flight(pending.tab_id)
+                        || self.close_window_after_saves
+                });
+                if tab_index.is_none() {
                     self.insert_batches[batch_index].remaining.clear();
+                } else if tab_busy {
+                    // The tab is mid-save or mid-reload: retry this file once
+                    // the save/reload completes instead of mutating the
+                    // session under an in-flight save plan.
+                    self.insert_batches[batch_index].remaining.push_front(path);
                 } else {
                     let outcome: Result<Option<usize>, String> = (|| {
                         let Some(tab_index) = self.find_tab_index(pending.tab_id) else {
@@ -1017,7 +1066,7 @@ impl Page2BitApp {
             .filter(|tab| {
                 tab.source_paths()
                     .iter()
-                    .any(|source| same_path(source, path))
+                    .any(|source| same_file_path(source, path))
             })
             .map(|tab| tab.id)
             .collect();
@@ -1049,6 +1098,7 @@ impl Page2BitApp {
         result: Result<SourceInfo, String>,
     ) {
         let Some(index) = self.find_tab_index(reload.tab_id) else {
+            self.pump_insert_batches();
             return;
         };
         match result {
@@ -1075,6 +1125,7 @@ impl Page2BitApp {
                 ));
             }
         }
+        self.pump_insert_batches();
     }
 
     fn on_pdf_written(
@@ -1128,8 +1179,18 @@ impl Page2BitApp {
                         if self.close_window_after_saves {
                             if self.close_after_save.is_empty() {
                                 self.close_window_after_saves = false;
-                                self.close_all_tabs();
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                                if self.dirty_tab_ids().is_empty() {
+                                    self.close_all_tabs();
+                                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                                } else {
+                                    // A tab changed after the save-all started:
+                                    // abort the window close instead of dropping
+                                    // that edit silently.
+                                    self.show_error(
+                                        "Закрытие окна отменено: появились новые несохранённые изменения"
+                                            .to_string(),
+                                    );
+                                }
                             }
                         } else {
                             self.close_tab_by_id(pending.tab_id);
@@ -1143,6 +1204,9 @@ impl Page2BitApp {
                 }
             },
         }
+        // Resume Insert/Append batches that were queued while this save was
+        // in flight (or during the reload that follows a save-over-source).
+        self.pump_insert_batches();
     }
 
     fn request_close_tab(&mut self, index: usize) {
@@ -1370,6 +1434,7 @@ impl Page2BitApp {
                             tab.path = Some(path);
                         }
                         self.active = index;
+                        self.pump_insert_batches();
                     }
                     Err(message) => {
                         self.close_tab(index);
@@ -2689,28 +2754,6 @@ fn show_tab_canvas(ui: &mut Ui, tab: &mut DocumentTab, available: Vec2, env: &mu
     *stored_layout = layout;
 }
 
-fn moved_index(from: usize, to: usize, index: usize) -> usize {
-    if index == from {
-        to
-    } else if from < to && index > from && index <= to {
-        index - 1
-    } else if from > to && index >= to && index < from {
-        index + 1
-    } else {
-        index
-    }
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (a.canonicalize(), b.canonicalize()) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
-}
-
 fn ask_save_path(title: &str, default_name: &str) -> Option<PathBuf> {
     let mut path = rfd::FileDialog::new()
         .set_title(title)
@@ -3734,6 +3777,183 @@ mod tests {
         key_frame(&mut app, &ctx, Key::Z, shift_command);
         assert_eq!(app.tabs[0].session.page_count(), 0);
         assert!(app.error_dialog.is_none());
+    }
+
+    #[test]
+    fn in_flight_save_blocks_page_edits_and_queues_inserts() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !page2bit_core::pdfium::pdfium_available() {
+            eprintln!("skipping in-flight save test: PDFium library not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let a_png = temp.path().join("a.png");
+        let b_png = temp.path().join("b.png");
+        let c_png = temp.path().join("c.png");
+        png(&a_png, 64, 48, [200, 40, 40, 255]);
+        png(&b_png, 80, 60, [40, 200, 80, 255]);
+        png(&c_png, 32, 24, [40, 80, 200, 255]);
+
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![a_png]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.loading_probe.is_none() && !tab.textures.is_empty())
+            }),
+            "initial tab did not load: error={:?}",
+            app.error_dialog
+        );
+        let tab_id = app.tabs[0].id;
+        app.queue_insert_files(tab_id, FileInsertMode::Append, vec![b_png]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs[0].session.page_count() == 2
+                    && app.insert_batches.is_empty()
+                    && app.pending_inserts.is_empty()
+            }),
+            "append did not finish: error={:?}",
+            app.error_dialog
+        );
+        // Establish a clean saved base document.
+        let base_pdf = temp.path().join("base.pdf");
+        assert!(app.start_save_to(tab_id, base_pdf.clone()));
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.pending_writes.is_empty()
+                    && app.pending_reloads.is_empty()
+                    && app.tabs[0].loading_probe.is_none()
+                    && !app.tabs[0].session.dirty()
+            }),
+            "base save did not finish: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none());
+        let base_ids: Vec<PageId> = app.tabs[0].session.pages().iter().map(|p| p.id).collect();
+
+        // Make one real edit before starting the save under test.
+        app.tabs[0].selection.click(0, false, false);
+        app.rotate_selected_pages(90);
+        assert!(app.tabs[0].session.dirty());
+        assert_eq!(app.tabs[0].session.pages()[0].rotation, 90);
+
+        let out = temp.path().join("locked.pdf");
+        assert!(app.start_save_to(tab_id, out.clone()));
+        assert!(app.saving_in_flight(tab_id));
+        assert!(app.tabs[0].session.dirty());
+
+        // No frame has run yet, so the save is deterministically in flight:
+        // every page edit must be refused instead of mutating the session
+        // under the already-captured save plan.
+        app.delete_selected();
+        assert_eq!(app.tabs[0].session.page_count(), 2);
+        assert_eq!(
+            app.tabs[0]
+                .selection
+                .selected()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert!(app
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Идёт сохранение")));
+        app.duplicate_selected();
+        assert_eq!(app.tabs[0].session.page_count(), 2);
+        app.move_selected_page(0, 1);
+        let ids_after_blocked_move: Vec<PageId> =
+            app.tabs[0].session.pages().iter().map(|p| p.id).collect();
+        assert_eq!(ids_after_blocked_move, base_ids);
+        app.history_step(false);
+        assert_eq!(app.tabs[0].session.page_count(), 2);
+        assert_eq!(app.tabs[0].session.pages()[0].rotation, 90);
+        app.rotate_selected_pages(90);
+        assert_eq!(app.tabs[0].session.pages()[0].rotation, 90);
+        assert!(app.tabs[0].session.dirty());
+
+        // An insert queued during the save waits for the save/reload to end
+        // and is then applied as a post-save edit (session becomes dirty again).
+        app.queue_insert_files(tab_id, FileInsertMode::Append, vec![c_png]);
+        assert!(app.pending_inserts.is_empty());
+        assert_eq!(app.insert_batches.len(), 1);
+        assert_eq!(app.tabs[0].session.page_count(), 2);
+
+        let start = Instant::now();
+        let mut saw_clean_two_page_state = false;
+        loop {
+            frame(&mut app, &ctx);
+            let tab = &app.tabs[0];
+            if !tab.session.dirty()
+                && app.pending_writes.is_empty()
+                && app.pending_reloads.is_empty()
+                && tab.loading_probe.is_none()
+                && tab.session.page_count() == 2
+            {
+                saw_clean_two_page_state = true;
+            }
+            if app.pending_writes.is_empty()
+                && app.pending_reloads.is_empty()
+                && app.insert_batches.is_empty()
+                && app.pending_inserts.is_empty()
+                && app.tabs[0].session.page_count() == 3
+                && app.tabs[0].thumb_pending.is_empty()
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "in-flight save/queued insert did not finish: error={:?}",
+                app.error_dialog
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            saw_clean_two_page_state,
+            "expected the save to complete on its captured 2-page plan"
+        );
+        assert!(app.error_dialog.is_none());
+        {
+            let tab = &app.tabs[0];
+            assert!(
+                tab.session.dirty(),
+                "queued post-save insert must stay dirty"
+            );
+            assert_eq!(tab.session.page_count(), 3);
+            let rotations: Vec<i32> = tab.session.pages().iter().map(|p| p.rotation).collect();
+            assert_eq!(rotations, vec![90, 0, 0]);
+            assert_eq!(
+                tab.selection.selected().iter().copied().collect::<Vec<_>>(),
+                vec![2]
+            );
+        }
+        // The file written by the in-flight save has exactly the pre-insert
+        // session (2 pages, page 0 rotated 90); the queued insert came after it.
+        assert!(out.is_file());
+        app.open_path(out.clone());
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.tabs
+                    .get(1)
+                    .is_some_and(|tab| tab.loading_probe.is_none() && tab.session.page_count() == 2)
+            }),
+            "saved PDF did not reopen: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none());
+        let reopened = &app.tabs[1];
+        assert_eq!(reopened.session.page_count(), 2);
+        let reopened_rotations: Vec<i32> = reopened
+            .session
+            .pages()
+            .iter()
+            .map(|p| p.rotation)
+            .collect();
+        assert_eq!(reopened_rotations, vec![90, 0]);
     }
 
     #[test]
