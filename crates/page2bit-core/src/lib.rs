@@ -5,6 +5,7 @@ pub mod error;
 pub mod image_input;
 pub mod image_pdf;
 pub mod libreoffice;
+pub mod migrate;
 pub mod page_set;
 pub mod pdf_view;
 pub mod pdfium;

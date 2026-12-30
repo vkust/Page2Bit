@@ -179,7 +179,42 @@ curl -X DELETE http://127.0.0.1:8765/jobs/<id>      # delete job and its temp fi
 Jobs are process-local in memory: run the local service with one worker (uvicorn default).
 Cancellation is cooperative — checked between parse/render stages and between batch files.
 
+## Page2Bit — native PDF viewer (Rust/egui)
+
+**Page2Bit** is the new native viewer (Windows 10/11 x64): a single Rust binary `page2bit.exe` with
+an `egui/eframe` UI and PDFium (`pdfium.dll` next to the exe), with no WebView2, Tauri, Chromium or
+Node.js.
+
+- Views PDFs, scans and images (PNG/JPEG/WebP/BMP/TIFF/GIF): thumbnails, zoom, rotation, text layer
+  and search; three selection types — pages, rectangular region, text.
+- Page organization (delete, move, rotate, duplicate, insert files/images, undo/redo) and saving to
+  a new PDF; export of selected pages, regions (PNG/JPEG) and text.
+- UniDoc OCR (selected pages or the whole document), per-tab OCR cache, export to
+  DOCX/XLSX/PPTX/Markdown; Windows context menu “Открыть в Page2Bit” and “Конвертировать в
+  DOCX/XLSX/PPTX/MD”; single-instance (a second launch hands the file to the open window).
+- The UniDoc pack (~43 MB) is downloaded only on an explicit user action into
+  `%LOCALAPPDATA%\Page2Bit\unidoc`; on first launch an existing pack in
+  `%LOCALAPPDATA%\PdfToAll\unidoc` is migrated automatically without modifying the old directory.
+  Without the pack PDFs still open and render — PDFium is bundled with the app.
+- Per-user NSIS installer (no admin rights, `%LOCALAPPDATA%\Page2Bit`, Start Menu shortcut,
+  uninstall key, context menu) and a portable zip of 4 files; `pdfium.dll` (UniDoc 0.2.8) is
+  bundled and licenses are in `THIRD_PARTY_LICENSES.txt`.
+
+```powershell
+powershell -File packaging\build-page2bit.ps1 -Version 0.1.43
+# -> dist\page2bit\Page2Bit_0.1.43_x64-setup.exe  (NSIS, installs into %LOCALAPPDATA%\Page2Bit)
+# -> dist\page2bit\Page2Bit-0.1.43-windows-x64.zip (portable: page2bit.exe, pdfium.dll, LICENSE, THIRD_PARTY_LICENSES.txt)
+```
+
+Requirements: Windows 10/11 x64; Node.js/WebView2/Tauri are not needed (Rust and NSIS are only
+required to build). Architecture, coordinate contract, install/uninstall, context menu, v1
+limitations, performance numbers and Windows acceptance evidence are in
+[docs/page2bit.md](docs/page2bit.md). The old Tauri shell (section below) remains until Task 13.
+
 ## Desktop shell (Tauri 2)
+
+> **Deprecated:** superseded by the native [Page2Bit](docs/page2bit.md) viewer (section above); the
+> `desktop/` shell and WebView2/Tauri dependencies are removed in Task 13.
 
 ![PdfToAll Desktop](docs/desktop.png)
 

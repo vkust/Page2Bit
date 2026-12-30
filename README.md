@@ -158,7 +158,42 @@ curl -X DELETE http://127.0.0.1:8765/jobs/<id>      # удалить задан�
 Задания живут в памяти процесса: локальный сервис запускайте в один worker (uvicorn по умолчанию).
 Отмена кооперативная — проверяется между стадиями разбора/рендера и между файлами пакета.
 
+## Page2Bit — нативный просмотрщик PDF (Rust/egui)
+
+**Page2Bit** — новый нативный просмотрщик (Windows 10/11 x64): один Rust-бинарник `page2bit.exe`
+с UI на `egui/eframe` и PDFium (`pdfium.dll` рядом с exe), без WebView2, Tauri, Chromium и
+Node.js.
+
+- Просмотр PDF, сканов и изображений (PNG/JPEG/WebP/BMP/TIFF/GIF): миниатюры, масштаб, поворот,
+  текстовый слой и поиск; три типа выделения — страницы, прямоугольная область, текст.
+- Организация страниц (удалить, переместить, повернуть, дублировать, вставить файлы/изображения,
+  undo/redo) и сохранение в новый PDF; экспорт выбранных страниц, области (PNG/JPEG) и текста.
+- OCR через UniDoc (выбранные страницы или весь документ), кэш OCR на вкладку, экспорт
+  DOCX/XLSX/PPTX/Markdown; контекстное меню Windows «Открыть в Page2Bit» и «Конвертировать в
+  DOCX/XLSX/PPTX/MD»; single-instance (повторный запуск передаёт файл в открытое окно).
+- UniDoc-пак (~43 МБ) скачивается только по явному действию пользователя в
+  `%LOCALAPPDATA%\Page2Bit\unidoc`; при первом запуске существующий пакет из
+  `%LOCALAPPDATA%\PdfToAll\unidoc` автоматически мигрирует в новый каталог (старый не изменяется).
+  Без пака PDF открывается и рендерится — PDFium поставляется вместе с приложением.
+- Установщик per-user (NSIS, без прав администратора, `%LOCALAPPDATA%\Page2Bit`, ярлык, ключ
+  удаления, контекстное меню) и портативный zip из 4 файлов; `pdfium.dll` (UniDoc 0.2.8) входит в
+  поставку, лицензии — в `THIRD_PARTY_LICENSES.txt`.
+
+```powershell
+powershell -File packaging\build-page2bit.ps1 -Version 0.1.43
+# -> dist\page2bit\Page2Bit_0.1.43_x64-setup.exe  (NSIS, ставится в %LOCALAPPDATA%\Page2Bit)
+# -> dist\page2bit\Page2Bit-0.1.43-windows-x64.zip (portable: page2bit.exe, pdfium.dll, LICENSE, THIRD_PARTY_LICENSES.txt)
+```
+
+Требования: Windows 10/11 x64; Node.js/WebView2/Tauri не нужны (Rust и NSIS — только для сборки).
+Архитектура, координатный контракт, установка/удаление, контекстное меню, ограничения v1, замеры
+производительности и приёмка Windows — в [docs/page2bit.md](docs/page2bit.md). Старая оболочка
+Tauri (раздел ниже) остаётся до Task 13.
+
 ## Десктоп-оболочка (Tauri 2)
+
+> **Устарело:** заменяется нативным просмотрщиком [Page2Bit](docs/page2bit.md) (см. раздел выше);
+> оболочка `desktop/` и зависимости WebView2/Tauri удаляются в Task 13.
 
 ![PdfToAll Desktop](docs/desktop.png)
 

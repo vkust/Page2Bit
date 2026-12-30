@@ -144,6 +144,57 @@ fn prepare_env(guard: &mut EnvGuard, tmp: &Path, zip_path: &Path) -> std::path::
 }
 
 #[test]
+fn default_dir_is_page2bit_and_override_precedence() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut guard = EnvGuard::new();
+    guard.set("PAGE2BIT_UNIDOC_DIR", None);
+    guard.set("PDFTOALL_UNIDOC_DIR", None);
+    #[cfg(windows)]
+    guard.set(
+        "LOCALAPPDATA",
+        Some(&tmp.path().join("local").to_string_lossy()),
+    );
+    #[cfg(not(windows))]
+    {
+        guard.set(
+            "USERPROFILE",
+            Some(&tmp.path().join("home").to_string_lossy()),
+        );
+        guard.set("HOME", Some(&tmp.path().join("home").to_string_lossy()));
+    }
+
+    #[cfg(windows)]
+    let default_dir = tmp.path().join("local").join("Page2Bit").join("unidoc");
+    #[cfg(not(windows))]
+    let default_dir = tmp
+        .path()
+        .join("home")
+        .join(".local")
+        .join("share")
+        .join("page2bit")
+        .join("unidoc");
+    assert_eq!(unidoc_pack_dir(), default_dir);
+    assert_eq!(unidoc_status().path, default_dir.to_string_lossy());
+
+    let legacy = tmp.path().join("legacy-unidoc");
+    let preferred = tmp.path().join("page2bit-unidoc");
+    guard.set("PDFTOALL_UNIDOC_DIR", Some(&legacy.to_string_lossy()));
+    assert_eq!(unidoc_pack_dir(), legacy);
+
+    guard.set("PAGE2BIT_UNIDOC_DIR", Some(&preferred.to_string_lossy()));
+    assert_eq!(unidoc_pack_dir(), preferred);
+    assert_eq!(unidoc_status().path, preferred.to_string_lossy());
+
+    guard.set("PAGE2BIT_UNIDOC_DIR", Some("  "));
+    assert_eq!(unidoc_pack_dir(), legacy);
+
+    guard.set("PDFTOALL_UNIDOC_DIR", Some(""));
+    guard.set("PAGE2BIT_UNIDOC_DIR", None);
+    assert_eq!(unidoc_pack_dir(), default_dir);
+}
+
+#[test]
 fn constants_and_default_status() {
     if !cfg!(windows) {
         eprintln!("skipping: UniDoc pack is Windows-only");

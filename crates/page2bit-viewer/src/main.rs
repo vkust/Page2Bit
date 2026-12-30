@@ -4,6 +4,7 @@
 mod app;
 mod ocr_panel;
 mod tab;
+mod trace;
 
 use std::path::PathBuf;
 use std::process;
@@ -55,6 +56,17 @@ fn run_gui(files: Vec<PathBuf>, convert: Option<ConvertRequest>) -> i32 {
         Some(server) => (Some(receiver), Some(server)),
         None => (None, None),
     };
+    // One-time copy of a legacy PdfToAll UniDoc pack into the Page2Bit
+    // location. Skipped when a directory override is set; errors are logged
+    // and never prevent the viewer from starting.
+    match page2bit_core::migrate::maybe_migrate_on_startup() {
+        Ok(true) => eprintln!(
+            "migrated legacy UniDoc pack to {}",
+            page2bit_core::unidoc_pack::unidoc_pack_dir().display()
+        ),
+        Ok(false) => {}
+        Err(err) => eprintln!("warning: UniDoc pack migration failed: {err}"),
+    }
     let session = AppSession {
         paths: if convert.is_some() { Vec::new() } else { files },
         convert,
@@ -84,6 +96,7 @@ fn run_gui(files: Vec<PathBuf>, convert: Option<ConvertRequest>) -> i32 {
 }
 
 fn main() {
+    trace::trace_start();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match plan_launch(&args) {
         Ok(LaunchPlan::Cli) => process::exit(page2bit_cli::run("page2bit", args)),

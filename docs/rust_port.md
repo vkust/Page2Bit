@@ -3,6 +3,55 @@
 Экспериментальная ветка от `b4bbe4f` (main, PdfToAll 0.1.43). Цель — перенести Python-часть
 (рендереры/API/CLI) на Rust и объединить ветку только после достижения приемлемого паритета.
 
+## Page2Bit (нативный просмотрщик, Tasks 1–12)
+
+Новый продукт **Page2Bit** (Windows-first, Rust/egui + PDFium) реализован в отдельных крейтах
+workspace: `page2bit-render`, `page2bit-core`, `page2bit-api`, `page2bit-cli`,
+`page2bit-platform`, `page2bit-viewer` (lib + бинарь `page2bit`). Tasks 1–12 завершены.
+
+- **Ядро (`page2bit-core`)**: `PageSet` (страницы, повороты, undo/redo-снапшоты, OCR per-`PageId`),
+  probe/render PDF и изображений через PDFium (координатный контракт с `/Rotate` и
+  `effective_rotation`), текстовый слой/поиск/bbox, рендер области/экспорт, конвертация через
+  `page2bit-render`, UniDoc-адаптер, установка/статус/удаление UniDoc-пака (0.2.8, закреплённые
+  URL/SHA-256), поиск `pdfium.dll`, геометрия image-страниц, миграция legacy-пака
+  `%LOCALAPPDATA%\PdfToAll\unidoc` → `%LOCALAPPDATA%\Page2Bit\unidoc`
+  (`migrate::maybe_migrate_on_startup`, `PAGE2BIT_UNIDOC_DIR` → `PDFTOALL_UNIDOC_DIR` → default).
+- **Viewer (`page2bit-viewer`)**: egui/eframe UI с вкладками, toolbar, миниатюрами и виртуализированным
+  canvas (LRU-кэш текстур), три типа выделения (страницы/область/текст), операции со страницами и
+  сохранение PDF, вставка изображений/файлов, OCR-панель и кэш OCR, конвертация выбранных/всего
+  документа в DOCX/XLSX/PPTX/MD, печать, single-instance IPC, контекстное меню Windows,
+  `--convert-to`, интеграция с дочерним процессом для OCR/конвертации, опциональная трассировка
+  `PAGE2BIT_TRACE=1` (`start`/`window`/`first_page`).
+- **Упаковка**: `packaging/page2bit.nsi` (per-user NSIS, `%LOCALAPPDATA%\Page2Bit`, ярлык, ключ
+  удаления, `integrate install/uninstall`, без admin/WebView2) и `packaging/build-page2bit.ps1`
+  (release-сборка `page2bit`, проверка/загрузка закреплённого `pdfium.dll`, сбор лицензий через
+  `collect_rust_licenses.py` + PDFium BSD-3-Clause, stage из 4 файлов, portable zip, NSIS).
+- **Тесты**: workspace `cargo test --locked --workspace` — 235 passed (226 из Tasks 1–11 + 7
+  `tests/migrate.rs`, тест дефолтного пути/приоритета override'ов в `tests/unidoc_pack.rs`, тест
+  `PAGE2BIT_TRACE`), fmt/clippy чистые; `python packaging/version.py --check` → 0.1.43.
+- **Приёмка Windows (31.12.2026)**: собраны `Page2Bit-0.1.43-windows-x64.zip` (15 292 938 Б) и
+  `Page2Bit_0.1.43_x64-setup.exe` (10 628 448 Б); чистая установка `/S` (файлы, ярлык, ключ
+  удаления, 45 verb'ов контекстного меню), первый запуск смигрировал legacy UniDoc 0.2.8
+  (`VERSION=0.2.8`, SHA-256 файлов совпали, legacy не изменён), офлайн-рендер без UniDoc-пака
+  подтверждён trace+скриншотом, отсутствие PDFium даёт читаемый диалог ошибки без падения,
+  single-instance handoff и `--convert-to` (DOCX/MD + суффикс ` (2)`) проверены, удаление `/S`
+  полностью очистило `%LOCALAPPDATA%\Page2Bit`, реестр и контекстное меню; старый
+  `%LOCALAPPDATA%\PdfToAll` не тронут. Замеры: окно 136 мс (3 стр.) / 124 мс (370 стр.),
+  первая страница 193 мс (3 стр.) / 815 мс (370 стр.), RSS `WorkingSet64` 121.2 MiB (3 стр.) /
+  129.2 MiB (370 стр.) / 121.5 MiB (20 стр.); цель <120 MB по `WorkingSet64` номинально не
+  выполнена на ~1% (private memory 68.6 MiB). Интерактивные GUI-сценарии (кнопки, загрузка пака из
+  UI, OCR-диалоги, сохранение/ошибки) headless не автоматизировались и перечислены в
+  `docs/page2bit.md` как ручные.
+- **Подробности**: `docs/page2bit.md` (архитектура, координатный контракт, сборка/упаковка,
+  контекстное меню, ограничения, производительность, приёмка), разделы Page2Bit в `README.md` /
+  `README.en.md`.
+
+**Остаток (Task 13):** удалить старую Tauri/WebView2-оболочку `desktop/`, `packaging/build-sidecar.ps1`
+и Tauri-упоминания в релизном workflow/CI, перевести релизный workflow на
+`packaging/build-page2bit.ps1`, добавить `tests/test_page2bit_packaging.py` (проверка отсутствия
+Tauri/WebView2 в установщике/графе зависимостей и отсутствия `msedgewebview2.exe` на чистой
+установке) и обновить `AGENTS.md`.
+
 ## Сделано (пилот 1: Markdown + OCR flow)
 
 - Удалён мёртвый `src/pdftoall/ocr_layout.py` и `tests/test_ocr_layout.py` (остатки marker/docling,

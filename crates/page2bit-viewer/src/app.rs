@@ -3866,6 +3866,7 @@ impl Page2BitApp {
                             tab.textures.insert(key.clone(), texture, bytes);
                             if tab.textures.get(&key).is_some() {
                                 tab.failed.remove(&key);
+                                crate::trace::trace_first_page_once();
                             } else {
                                 // A single texture larger than the cache budget
                                 // would otherwise be re-requested every frame.
@@ -5142,6 +5143,7 @@ impl Page2BitApp {
             // it regularly so handoffs are picked up without user input.
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        crate::trace::trace_window_once();
     }
 }
 

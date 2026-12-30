@@ -2,7 +2,9 @@
 //!
 //! Mirrors `src/pdftoall/unidoc_pack.py`: status without network, verified
 //! download, safe extraction, atomic replace and removal. The pack lives at
-//! `%LOCALAPPDATA%\\PdfToAll\\unidoc` (or `PDFTOALL_UNIDOC_DIR`).
+//! `%LOCALAPPDATA%\Page2Bit\unidoc` on Windows (`~/.local/share/page2bit/unidoc`
+//! elsewhere), overridable by `PAGE2BIT_UNIDOC_DIR` (preferred) or the legacy
+//! `PDFTOALL_UNIDOC_DIR`.
 
 use std::collections::HashSet;
 use std::env;
@@ -165,11 +167,24 @@ fn absolute_path(path: &Path) -> PathBuf {
     }
 }
 
-pub fn unidoc_pack_dir() -> PathBuf {
-    let override_dir = env_trim("PDFTOALL_UNIDOC_DIR");
-    if !override_dir.is_empty() {
-        return expanduser(&override_dir);
+fn unidoc_dir_override_in() -> Option<String> {
+    for name in ["PAGE2BIT_UNIDOC_DIR", "PDFTOALL_UNIDOC_DIR"] {
+        let value = env_trim(name);
+        if !value.is_empty() {
+            return Some(value);
+        }
     }
+    None
+}
+
+/// Configured UniDoc directory override (`PAGE2BIT_UNIDOC_DIR` first, then the
+/// legacy `PDFTOALL_UNIDOC_DIR`), expanded but not otherwise resolved.
+pub(crate) fn dir_env_override() -> Option<PathBuf> {
+    unidoc_dir_override_in().map(|value| expanduser(&value))
+}
+
+/// Default UniDoc pack directory for this platform, ignoring env overrides.
+pub fn default_unidoc_pack_dir() -> PathBuf {
     if cfg!(windows) {
         let local = env_trim("LOCALAPPDATA");
         let base = if local.is_empty() {
@@ -180,15 +195,22 @@ pub fn unidoc_pack_dir() -> PathBuf {
         } else {
             PathBuf::from(local)
         };
-        base.join("PdfToAll").join("unidoc")
+        base.join("Page2Bit").join("unidoc")
     } else {
         home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".local")
             .join("share")
-            .join("pdftoall")
+            .join("page2bit")
             .join("unidoc")
     }
+}
+
+pub fn unidoc_pack_dir() -> PathBuf {
+    if let Some(override_dir) = dir_env_override() {
+        return override_dir;
+    }
+    default_unidoc_pack_dir()
 }
 
 pub fn unidoc_engine_path() -> Option<String> {
@@ -947,7 +969,7 @@ pub fn install_unidoc_pack(mut progress: PackProgress<'_>) -> Result<UnidocStatu
 pub fn remove_unidoc_pack() -> Result<UnidocStatus> {
     require_windows("removal")?;
     let raw = unidoc_pack_dir();
-    if env_trim("PDFTOALL_UNIDOC_DIR").is_empty() && !raw.exists() {
+    if dir_env_override().is_none() && !raw.exists() {
         return Ok(unidoc_status());
     }
     let target = validate_install_dir(&raw)?;

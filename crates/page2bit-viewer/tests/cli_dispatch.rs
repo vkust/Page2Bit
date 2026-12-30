@@ -158,7 +158,9 @@ fn convert_to_argument_errors_exit_2_before_starting_the_gui() {
 
 #[test]
 fn info_subcommand_uses_cli_path() {
-    let sample = sample_pdf();
+    // Image input exercises the CLI dispatch without requiring an installed
+    // UniDoc engine (PDF `info` parses through UniDoc).
+    let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/desktop.png");
     assert!(sample.is_file(), "sample missing: {}", sample.display());
     let output = binary()
         .arg("info")
@@ -173,7 +175,7 @@ fn info_subcommand_uses_cli_path() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("\"pages\": 3"),
-        "info output did not report 3 pages: {stdout}"
+        stdout.contains("\"pages\": 1") && stdout.contains("\"scanned\": true"),
+        "info output did not report the image page: {stdout}"
     );
 }

@@ -16,6 +16,7 @@
 | pypdf | BSD-3 | число страниц, метаданные, позже склейка/разрезание PDF |
 | FastAPI / Starlette | MIT / BSD-3 | локальный API |
 | reportlab | BSD | только тестовые фикстуры |
+| PDFium (`pdfium.dll`, UniDoc 0.2.8) | BSD-3-Clause | рендер PDF в Page2Bit; DLL кладётся рядом с `page2bit.exe`, текст лицензии PDFium дописывается в `THIRD_PARTY_LICENSES.txt` (вместе с лицензиями Rust-крейтов от `packaging/collect_rust_licenses.py`) |
 
 ## Опциональные движки
 
