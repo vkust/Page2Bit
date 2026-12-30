@@ -9,20 +9,20 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
-use image::metadata::Orientation;
 use image::{DynamicImage, ImageFormat, RgbaImage};
-use pdfium_render::prelude::{
-    PdfDocument, PdfPage, PdfPageRenderRotation, PdfRenderConfig, Pdfium,
-};
+use pdfium_render::prelude::{PdfDocument, PdfPage, PdfRenderConfig, Pdfium};
 
 use crate::error::{PdftoallError, Result};
-use crate::image_input::{decode_gif, decode_tiff, encode_jpeg, image_error};
-use crate::image_pdf::{image_page_infos, ImagePageInfo};
-use crate::page_set::{PageSet, SourceKind};
+use crate::image_input::encode_jpeg;
+use crate::image_pdf::{
+    apply_exif_orientation, decode_frames_raw, detect_format, image_page_infos, read_image_bytes,
+    ImagePageInfo,
+};
+use crate::page_set::{pdf_rotation_degrees, pdfium_rotation, PageSet, SourceKind};
+use crate::word_positions::snap_pdfium_angle;
 
 /// Maximum distance from a line's running baseline for a glyph to join it.
 const MAX_LINE_BASELINE_TOLERANCE: f64 = 8.0;
@@ -75,24 +75,6 @@ fn validate_scale(scale: f32) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-fn pdf_rotation_degrees(rotation: PdfPageRenderRotation) -> i32 {
-    match rotation {
-        PdfPageRenderRotation::None => 0,
-        PdfPageRenderRotation::Degrees90 => 90,
-        PdfPageRenderRotation::Degrees180 => 180,
-        PdfPageRenderRotation::Degrees270 => 270,
-    }
-}
-
-fn pdfium_rotation(rotation: i32) -> PdfPageRenderRotation {
-    match rotation.rem_euclid(360) {
-        90 => PdfPageRenderRotation::Degrees90,
-        180 => PdfPageRenderRotation::Degrees180,
-        270 => PdfPageRenderRotation::Degrees270,
-        _ => PdfPageRenderRotation::None,
-    }
 }
 
 /// Output pixel size for a pt length: `ceil(size_pt * scale)`, tolerating
@@ -273,7 +255,7 @@ pub fn render_pdf_page(
     let extra = (rotation - geometry.intrinsic).rem_euclid(360);
     let config = PdfRenderConfig::new()
         .set_fixed_size(full_w as i32, full_h as i32)
-        .rotate(pdfium_rotation(extra), false);
+        .rotate(pdfium_rotation(extra)?, false);
     let bitmap = page.render_with_config(&config).map_err(|err| {
         PdftoallError::input(format!("cannot render PDF page {}: {err}", page_index + 1))
     })?;
@@ -314,26 +296,10 @@ fn decode_image_frame(path: &Path, page_index: usize) -> Result<(DynamicImage, I
         )));
     }
     let info = infos[page_index];
-    let raw = fs::read(path).map_err(|err| image_error(err.to_string()))?;
-    if raw.is_empty() {
-        return Err(image_error("empty file"));
-    }
-    let format = image::guess_format(&raw).map_err(|err| image_error(err.to_string()))?;
-    let mut frames: Vec<DynamicImage> = match format {
-        ImageFormat::Gif => decode_gif(&raw)?,
-        ImageFormat::Tiff => decode_tiff(&raw)?,
-        _ => {
-            let reader = image::ImageReader::new(Cursor::new(&raw))
-                .with_guessed_format()
-                .map_err(|err| image_error(err.to_string()))?;
-            let decoder = reader
-                .into_decoder()
-                .map_err(|err| image_error(err.to_string()))?;
-            let frame =
-                DynamicImage::from_decoder(decoder).map_err(|err| image_error(err.to_string()))?;
-            vec![frame]
-        }
-    };
+    let raw = read_image_bytes(path)?;
+    let format = detect_format(&raw)?;
+    // Raw frames never carry orientation; apply the metadata orientation once.
+    let mut frames = decode_frames_raw(&raw, format)?;
     if page_index >= frames.len() {
         return Err(PdftoallError::value(format!(
             "image page index {page_index} out of range ({} frames)",
@@ -341,13 +307,7 @@ fn decode_image_frame(path: &Path, page_index: usize) -> Result<(DynamicImage, I
         )));
     }
     let frame = &mut frames[page_index];
-    if info.orientation > 1 {
-        if let Ok(value) = u8::try_from(info.orientation) {
-            if let Some(orientation) = Orientation::from_exif(value) {
-                frame.apply_orientation(orientation);
-            }
-        }
-    }
+    apply_exif_orientation(frame, info.orientation);
     Ok((frames.swap_remove(page_index), info))
 }
 
@@ -425,19 +385,6 @@ struct DisplayedGlyph {
     bbox: [f64; 4],
 }
 
-fn snap_angle(angle: f64) -> i32 {
-    if !angle.is_finite() {
-        return 0;
-    }
-    let normalized = angle.rem_euclid(360.0);
-    let snapped = (normalized / 90.0).round() * 90.0;
-    if (normalized - snapped).abs() <= 20.0 {
-        (snapped as i32).rem_euclid(360)
-    } else {
-        90
-    }
-}
-
 fn extract_raw_glyphs(page: &PdfPage<'_>, raw_height: f64) -> Result<Vec<RawGlyph>> {
     let text = page
         .text()
@@ -489,7 +436,7 @@ fn extract_raw_glyphs(page: &PdfPage<'_>, raw_height: f64) -> Result<Vec<RawGlyp
         };
         let angle = ch
             .angle_degrees()
-            .map(|value| snap_angle(f64::from(value)))
+            .map(|value| snap_pdfium_angle(f64::from(value)) as i32)
             .unwrap_or(0);
         glyphs.push(RawGlyph {
             text: unicode.to_string(),

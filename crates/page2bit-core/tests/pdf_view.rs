@@ -407,6 +407,156 @@ fn write_jpeg_with_orientation(path: &Path, orientation: u16) {
     fs::write(path, &out).unwrap();
 }
 
+fn write_tiff_with_orientation(
+    path: &Path,
+    width: u32,
+    height: u32,
+    orientation: u16,
+    sixteen_bit: bool,
+) {
+    let file = fs::File::create(path).unwrap();
+    let mut encoder = tiff::encoder::TiffEncoder::new(file).unwrap();
+    if sixteen_bit {
+        let mut image = encoder
+            .new_image::<tiff::encoder::colortype::RGB16>(width, height)
+            .unwrap();
+        image
+            .encoder()
+            .write_tag(tiff::tags::Tag::Orientation, orientation)
+            .unwrap();
+        let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+        for _y in 0..height {
+            for x in 0..width {
+                if x < width / 2 {
+                    pixels.extend_from_slice(&[60_000u16, 0, 0]);
+                } else {
+                    pixels.extend_from_slice(&[0, 0, 60_000u16]);
+                }
+            }
+        }
+        image.write_data(&pixels).unwrap();
+    } else {
+        let mut image = encoder
+            .new_image::<tiff::encoder::colortype::RGB8>(width, height)
+            .unwrap();
+        image
+            .encoder()
+            .write_tag(tiff::tags::Tag::Orientation, orientation)
+            .unwrap();
+        let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+        for _y in 0..height {
+            for x in 0..width {
+                if x < width / 2 {
+                    pixels.extend_from_slice(&[220u8, 30, 30]);
+                } else {
+                    pixels.extend_from_slice(&[30, 30, 220]);
+                }
+            }
+        }
+        image.write_data(&pixels).unwrap();
+    }
+}
+
+#[test]
+fn oriented_tiff_applies_orientation_exactly_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Primary `tiff` crate decode path: 8-bit RGB with EXIF orientation 6.
+    let primary = tmp.path().join("oriented8.tiff");
+    write_tiff_with_orientation(&primary, 320, 160, 6, false);
+    // Fallback `image` reader path: 16-bit RGB is rejected by
+    // `tiff_frame_to_dynamic`, so `decode_tiff` falls back to the image crate.
+    let fallback = tmp.path().join("oriented16.tiff");
+    write_tiff_with_orientation(&fallback, 320, 160, 6, true);
+    let mut decoder =
+        tiff::decoder::Decoder::new(std::io::Cursor::new(fs::read(&fallback).unwrap())).unwrap();
+    assert_eq!(
+        decoder.colortype().unwrap(),
+        tiff::ColorType::RGB(16),
+        "16-bit TIFF must exercise the image-reader fallback path"
+    );
+
+    for path in [&primary, &fallback] {
+        let infos = page2bit_core::image_pdf::image_page_infos(path).unwrap();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].orientation, 6, "{}", path.display());
+        assert_eq!((infos[0].width_px, infos[0].height_px), (160, 320));
+
+        let rendered = render_image_page(path, 0, 0, 1.0, None).unwrap();
+        assert!(
+            (rendered.width as i64 - 120).abs() <= 1,
+            "{} width {}",
+            path.display(),
+            rendered.width
+        );
+        assert!(
+            (rendered.height as i64 - 240).abs() <= 1,
+            "{} height {}",
+            path.display(),
+            rendered.height
+        );
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * rendered.width + x) * 4;
+            [
+                rendered.rgba[offset],
+                rendered.rgba[offset + 1],
+                rendered.rgba[offset + 2],
+            ]
+        };
+        // The raw left half (red) becomes the top half after one clockwise
+        // orientation; a double rotation would leave the top-left blue.
+        let top_left = pixel(rendered.width / 4, rendered.height / 4);
+        let bottom_left = pixel(rendered.width / 4, rendered.height * 3 / 4);
+        assert!(
+            top_left[0] > 150 && top_left[2] < 100,
+            "{} top-left {top_left:?}",
+            path.display()
+        );
+        assert!(
+            bottom_left[2] > 150 && bottom_left[0] < 100,
+            "{} bottom-left {bottom_left:?}",
+            path.display()
+        );
+
+        let rotated = render_image_page(path, 0, 90, 1.0, None).unwrap();
+        assert!(
+            (rotated.width as i64 - 240).abs() <= 1,
+            "{} rotated width {}",
+            path.display(),
+            rotated.width
+        );
+        assert!(
+            (rotated.height as i64 - 120).abs() <= 1,
+            "{} rotated height {}",
+            path.display(),
+            rotated.height
+        );
+
+        // Original export keeps the oriented source pixels (160x320).
+        let mut set = PageSet::new();
+        let info = probe_source(path).unwrap();
+        let source = set.add_source(info);
+        set.insert_source(source, None, None).unwrap();
+        let out_dir = tmp.path().join(path.file_stem().unwrap().to_str().unwrap());
+        fs::create_dir(&out_dir).unwrap();
+        let paths = export_page_images(
+            &set,
+            &[0],
+            ExportScale::Original,
+            ImageExportFormat::Png,
+            &out_dir,
+            "{name}",
+        )
+        .unwrap();
+        let decoded = image::open(&paths[0]).unwrap();
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (160, 320),
+            "{}",
+            path.display()
+        );
+    }
+}
+
 #[test]
 fn render_image_page_applies_exif_orientation() {
     let tmp = tempfile::tempdir().unwrap();

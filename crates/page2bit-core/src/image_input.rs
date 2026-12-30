@@ -167,17 +167,18 @@ pub(crate) fn decode_tiff(raw: &[u8]) -> Result<Vec<DynamicImage>> {
     Ok(frames)
 }
 
+/// Raw decode fallback used by `decode_tiff` when the `tiff` crate cannot
+/// handle a frame. Orientation is intentionally not applied here: TIFF callers
+/// (`image_pdf` geometry and the viewer) apply the metadata orientation exactly
+/// once, and applying it here too would double-rotate fallback frames.
 fn decode_with_image_reader(raw: &[u8]) -> Result<Vec<DynamicImage>> {
     let reader = image::ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .map_err(|err| image_error(err.to_string()))?;
-    let mut decoder = reader
+    let decoder = reader
         .into_decoder()
         .map_err(|err| image_error(err.to_string()))?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut frame =
-        DynamicImage::from_decoder(decoder).map_err(|err| image_error(err.to_string()))?;
-    frame.apply_orientation(orientation);
+    let frame = DynamicImage::from_decoder(decoder).map_err(|err| image_error(err.to_string()))?;
     Ok(vec![frame])
 }
 

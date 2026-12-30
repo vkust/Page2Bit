@@ -101,7 +101,7 @@ pub fn resolve_image_geometry(
     }
 }
 
-fn read_image_bytes(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_image_bytes(path: &Path) -> Result<Vec<u8>> {
     let raw = fs::read(path).map_err(|err| image_error(err.to_string()))?;
     if raw.is_empty() {
         return Err(image_error("empty file"));
@@ -109,7 +109,7 @@ fn read_image_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-fn detect_format(raw: &[u8]) -> Result<ImageFormat> {
+pub(crate) fn detect_format(raw: &[u8]) -> Result<ImageFormat> {
     image::guess_format(raw).map_err(|err| image_error(err.to_string()))
 }
 
@@ -520,7 +520,9 @@ fn frame_metas(raw: &[u8], format: ImageFormat) -> Result<Vec<FrameMeta>> {
     }
 }
 
-fn decode_frames_raw(raw: &[u8], format: ImageFormat) -> Result<Vec<DynamicImage>> {
+/// Decode every frame without applying EXIF orientation; callers apply the
+/// orientation from `ImagePageInfo`/`FrameMeta` once via `apply_exif_orientation`.
+pub(crate) fn decode_frames_raw(raw: &[u8], format: ImageFormat) -> Result<Vec<DynamicImage>> {
     match format {
         ImageFormat::Gif => decode_gif(raw),
         ImageFormat::Tiff => decode_tiff(raw),
@@ -538,7 +540,7 @@ fn decode_frames_raw(raw: &[u8], format: ImageFormat) -> Result<Vec<DynamicImage
     }
 }
 
-fn apply_exif_orientation(frame: &mut DynamicImage, orientation: u32) {
+pub(crate) fn apply_exif_orientation(frame: &mut DynamicImage, orientation: u32) {
     if orientation <= 1 {
         return;
     }

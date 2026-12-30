@@ -61,7 +61,7 @@ fn median(values: &[f64]) -> f64 {
     }
 }
 
-fn snap_pdfium_angle(angle: f64) -> f64 {
+pub(crate) fn snap_pdfium_angle(angle: f64) -> f64 {
     if !angle.is_finite() {
         return 0.0;
     }

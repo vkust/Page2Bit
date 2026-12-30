@@ -422,7 +422,7 @@ fn pdfium_required() -> Result<&'static Pdfium> {
     crate::pdfium::pdfium().ok_or_else(|| PdftoallError::input("PDFium library not found"))
 }
 
-fn pdf_rotation_degrees(rotation: PdfPageRenderRotation) -> i32 {
+pub(crate) fn pdf_rotation_degrees(rotation: PdfPageRenderRotation) -> i32 {
     match rotation {
         PdfPageRenderRotation::None => 0,
         PdfPageRenderRotation::Degrees90 => 90,
@@ -431,7 +431,7 @@ fn pdf_rotation_degrees(rotation: PdfPageRenderRotation) -> i32 {
     }
 }
 
-fn pdfium_rotation(rotation: i32) -> Result<PdfPageRenderRotation> {
+pub(crate) fn pdfium_rotation(rotation: i32) -> Result<PdfPageRenderRotation> {
     match rotation.rem_euclid(360) {
         0 => Ok(PdfPageRenderRotation::None),
         90 => Ok(PdfPageRenderRotation::Degrees90),
