@@ -6,6 +6,7 @@ members = [
     "crates/page2bit-api",
     "crates/page2bit-cli",
     "crates/page2bit-platform",
+    "crates/page2bit-viewer",
 ]
 exclude = ["desktop"]
 
