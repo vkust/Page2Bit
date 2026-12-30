@@ -3,7 +3,10 @@
 pub mod engines;
 pub mod error;
 pub mod image_input;
+pub mod image_pdf;
 pub mod libreoffice;
+pub mod page_set;
+pub mod pdfium;
 pub mod pipeline;
 pub mod unidoc;
 pub mod unidoc_pack;

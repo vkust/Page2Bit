@@ -4,80 +4,17 @@
 //! UniDoc does not expose per-word geometry; matching its lines with PDFium
 //! characters lets the flow renderer reproduce uneven justification gaps,
 //! restore compressed spaces and attach superscript/subscript rises. PDFium is
-//! loaded dynamically from `PDFIUM_PATH`, next to `unidoc-engine`, or from the
-//! UniDoc pack directory; without it this pass is a no-op.
+//! loaded through the shared locator in `crate::pdfium` (`PDFIUM_PATH`, next to
+//! the executable, next to `unidoc-engine`, or the UniDoc pack directory);
+//! without it this pass is a no-op.
 
 use std::cmp::Ordering;
-use std::env;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use page2bit_render::model::{cell_visual_lines, sanitize_text, Document, Page, TextLine, TextRun};
-use pdfium_render::prelude::{PdfPage, PdfPageRenderRotation, Pdfium};
+use pdfium_render::prelude::{PdfPage, PdfPageRenderRotation};
 
-static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
-
-fn library_name() -> &'static str {
-    if cfg!(windows) {
-        "pdfium.dll"
-    } else if cfg!(target_os = "macos") {
-        "libpdfium.dylib"
-    } else {
-        "libpdfium.so"
-    }
-}
-
-fn find_pdfium() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("PDFIUM_PATH") {
-        let explicit = explicit.trim();
-        if !explicit.is_empty() {
-            let path = PathBuf::from(explicit);
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-    let name = library_name();
-    if let Some(binary) = crate::unidoc::unidoc_bin() {
-        if let Some(dir) = binary.parent() {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let pack = crate::unidoc_pack::unidoc_pack_dir().join(name);
-    if pack.is_file() {
-        return Some(pack);
-    }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn pdfium() -> Option<&'static Pdfium> {
-    if let Some(bound) = PDFIUM.get() {
-        return Some(bound);
-    }
-    // Do not cache a failed lookup: the UniDoc pack (and its pdfium.dll) can be
-    // installed after this process has started.
-    let path = find_pdfium()?;
-    let bindings = Pdfium::bind_to_library(&path).ok()?;
-    let _ = PDFIUM.set(Pdfium::new(bindings));
-    PDFIUM.get()
-}
-
-/// True when a PDFium shared library was found and bound.
-pub fn pdfium_available() -> bool {
-    pdfium().is_some()
-}
+pub use crate::pdfium::pdfium_available;
 
 #[derive(Clone, Debug)]
 struct Char {
@@ -977,7 +914,7 @@ pub fn attach_word_positions(doc: &mut Document, path: &str) {
     if path.is_empty() {
         return;
     }
-    let Some(pdfium) = pdfium() else {
+    let Some(pdfium) = crate::pdfium::pdfium() else {
         return;
     };
     let bytes = match fs::read(path) {

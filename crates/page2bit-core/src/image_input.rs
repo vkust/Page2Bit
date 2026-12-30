@@ -23,7 +23,7 @@ pub const IMAGE_PAGE_WIDTH: f64 = 595.28;
 pub const IMAGE_PAGE_HEIGHT: f64 = 841.89;
 pub const IMAGE_MARGIN: f64 = 18.0;
 
-fn image_error(message: impl AsRef<str>) -> PdftoallError {
+pub(crate) fn image_error(message: impl AsRef<str>) -> PdftoallError {
     PdftoallError::input(format!("cannot read image: {}", message.as_ref()))
 }
 
@@ -44,11 +44,11 @@ pub fn is_supported_input_name(name: &str) -> bool {
     suffix == ".pdf" || IMAGE_EXTENSIONS.contains(&suffix.as_str())
 }
 
-struct OpenedFrames {
-    fmt: String,
-    frames: Vec<DynamicImage>,
-    raw: Vec<u8>,
-    preserve_original: bool,
+pub(crate) struct OpenedFrames {
+    pub(crate) fmt: String,
+    pub(crate) frames: Vec<DynamicImage>,
+    pub(crate) raw: Vec<u8>,
+    pub(crate) preserve_original: bool,
 }
 
 fn format_label(format: ImageFormat) -> String {
@@ -63,7 +63,7 @@ fn format_label(format: ImageFormat) -> String {
     }
 }
 
-fn has_alpha(frame: &DynamicImage) -> bool {
+pub(crate) fn has_alpha(frame: &DynamicImage) -> bool {
     matches!(
         frame,
         DynamicImage::ImageRgba8(_)
@@ -73,7 +73,7 @@ fn has_alpha(frame: &DynamicImage) -> bool {
     )
 }
 
-fn decode_gif(raw: &[u8]) -> Result<Vec<DynamicImage>> {
+pub(crate) fn decode_gif(raw: &[u8]) -> Result<Vec<DynamicImage>> {
     let decoder = GifDecoder::new(Cursor::new(raw)).map_err(|err| image_error(err.to_string()))?;
     let frames = decoder
         .into_frames()
@@ -121,7 +121,7 @@ fn tiff_frame_to_dynamic(
     }
 }
 
-fn decode_tiff(raw: &[u8]) -> Result<Vec<DynamicImage>> {
+pub(crate) fn decode_tiff(raw: &[u8]) -> Result<Vec<DynamicImage>> {
     let cursor = Cursor::new(raw);
     let mut decoder = match tiff::decoder::Decoder::new(cursor) {
         Ok(decoder) => decoder,
@@ -181,7 +181,7 @@ fn decode_with_image_reader(raw: &[u8]) -> Result<Vec<DynamicImage>> {
     Ok(vec![frame])
 }
 
-fn open_frames(src: &str) -> Result<OpenedFrames> {
+pub(crate) fn open_frames(src: &str) -> Result<OpenedFrames> {
     let raw = fs::read(src).map_err(|err| image_error(err.to_string()))?;
     if raw.is_empty() {
         return Err(image_error("empty file"));
@@ -256,7 +256,7 @@ fn encode_png(image: &DynamicImage) -> Result<Vec<u8>> {
     Ok(cursor.into_inner())
 }
 
-fn encode_jpeg(image: &image::RgbImage, quality: u8) -> Result<Vec<u8>> {
+pub(crate) fn encode_jpeg(image: &image::RgbImage, quality: u8) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut encoder = JpegEncoder::new_with_quality(&mut out, quality);
     encoder
@@ -365,7 +365,7 @@ pub fn image_to_document(src: &str) -> Result<Document> {
     })
 }
 
-fn flatten_on_white(frame: &DynamicImage) -> image::RgbImage {
+pub(crate) fn flatten_on_white(frame: &DynamicImage) -> image::RgbImage {
     if !has_alpha(frame) {
         return frame.to_rgb8();
     }
