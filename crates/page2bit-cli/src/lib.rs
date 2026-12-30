@@ -597,6 +597,14 @@ pub fn run(program: &str, args: Vec<String>) -> i32 {
         return 0;
     }
     let rest = &args[1..];
+    if matches!(first, "convert" | "parse" | "info" | "engines" | "serve") {
+        // Every CLI/compat entry point that can resolve UniDoc migrates a
+        // complete legacy PdfToAll pack into the Page2Bit location. Overrides
+        // (PAGE2BIT_UNIDOC_DIR/PDFTOALL_UNIDOC_DIR) disable migration inside.
+        if let Err(err) = page2bit_core::migrate::maybe_migrate_on_startup() {
+            eprintln!("warning: UniDoc pack migration failed: {}", err.message);
+        }
+    }
     match first {
         "convert" => convert_command(program, rest),
         "parse" => protocol::parse_command(program, rest),

@@ -8,7 +8,7 @@
 //! applied to the unrotated source page.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
@@ -609,7 +609,14 @@ pub fn search_page(text: &PageText, query: &str, case_sensitive: bool) -> Vec<[f
         if case_sensitive {
             value.chars().collect()
         } else {
-            value.to_lowercase().chars().collect()
+            // Per-character folding (like glyph folding below) so contextual
+            // final sigma from whole-string lowercasing cannot diverge; treat
+            // both sigmas as equivalent for case-insensitive search.
+            value
+                .chars()
+                .flat_map(char::to_lowercase)
+                .map(|ch| if ch == 'ς' { 'σ' } else { ch })
+                .collect()
         }
     };
     let query_chars = fold(query);
@@ -792,6 +799,43 @@ pub fn export_page_images(
     }
 
     let extension = export_extension(format);
+    // Validate all destination names before rendering anything, so patterns
+    // without `{n}` (or colliding source stems) never overwrite each other.
+    let mut destinations: Vec<PathBuf> = Vec::with_capacity(indices.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(indices.len());
+    for (order, &index) in indices.iter().enumerate() {
+        let page = set.pages()[index];
+        let source = set
+            .sources()
+            .iter()
+            .find(|source| source.id == page.source)
+            .ok_or_else(|| {
+                PdftoallError::value(format!("page references missing source {}", page.source.0))
+            })?;
+        let path = match &source.info.kind {
+            SourceKind::Pdf(path) | SourceKind::Image(path) => path,
+        };
+        let stem = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("page");
+        let file_name = apply_export_pattern(pattern, stem, order + 1);
+        let destination = out_dir.join(format!("{file_name}.{extension}"));
+        let key = if cfg!(windows) {
+            destination.to_string_lossy().to_lowercase()
+        } else {
+            destination.to_string_lossy().into_owned()
+        };
+        if !seen.insert(key) {
+            return Err(PdftoallError::value(format!(
+                "export pattern '{pattern}' produces duplicate destination {}",
+                destination.display()
+            )));
+        }
+        destinations.push(destination);
+    }
+
     let mut pdfium_instance: Option<&'static Pdfium> = None;
     let mut documents: HashMap<PathBuf, PdfDocument<'static>> = HashMap::new();
     let mut staged: Vec<(tempfile::NamedTempFile, PathBuf)> = Vec::with_capacity(indices.len());
@@ -805,7 +849,7 @@ pub fn export_page_images(
             .ok_or_else(|| {
                 PdftoallError::value(format!("page references missing source {}", page.source.0))
             })?;
-        let (path, rendered) = match &source.info.kind {
+        let (_, rendered) = match &source.info.kind {
             SourceKind::Pdf(path) => {
                 let pdfium = match pdfium_instance {
                     Some(pdfium) => pdfium,
@@ -854,13 +898,7 @@ pub fn export_page_images(
             ImageExportFormat::Png => encode_png(&rendered)?,
             ImageExportFormat::Jpeg => encode_jpeg_rendered(&rendered)?,
         };
-        let stem = path
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .filter(|value| !value.is_empty())
-            .unwrap_or("page");
-        let file_name = apply_export_pattern(pattern, stem, order + 1);
-        let destination = out_dir.join(format!("{file_name}.{extension}"));
+        let destination = destinations[order].clone();
         let temp = write_export_temp(out_dir, &bytes)?;
         staged.push((temp, destination));
     }

@@ -130,6 +130,11 @@ pub fn migrate_unidoc_from(legacy: &Path, dest: &Path) -> Result<bool> {
     }
     if let Err(err) = fs::rename(&temp, dest) {
         cleanup_temp(&temp);
+        // Another process (e.g. a concurrent CLI invocation) may have
+        // installed the destination between our check and the rename.
+        if dest.exists() || fs::symlink_metadata(dest).is_ok() {
+            return Ok(false);
+        }
         return Err(PdftoallError::io(format!(
             "failed to finish UniDoc pack migration to {}: {err}",
             dest.display()

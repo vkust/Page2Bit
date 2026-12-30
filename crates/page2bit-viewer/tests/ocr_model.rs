@@ -283,7 +283,8 @@ fn cached_conversion_job_writes_output_and_cleans_temp_dir() {
         TargetFormat::Md,
         target.clone(),
         document.clone(),
-    );
+    )
+    .unwrap();
     let temp = job.temp_dir.path().to_path_buf();
     let start = Instant::now();
     while !job.is_terminal() {

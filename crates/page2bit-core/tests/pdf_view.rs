@@ -991,3 +991,97 @@ fn export_page_images_leaves_no_partial_files_on_failure() {
     assert_eq!(err.kind, ErrorKind::Io);
     assert!(!missing_out.exists());
 }
+
+#[test]
+fn search_page_folds_greek_final_sigma_consistently() {
+    let glyph = |text: &str, x: f64| PdfGlyph {
+        text: text.to_string(),
+        bbox: [x, 0.0, x + 10.0, 10.0],
+        line: 0,
+    };
+    let uppercase = PageText {
+        text: "ΟΔΟΣ".to_string(),
+        glyphs: vec![
+            glyph("Ο", 0.0),
+            glyph("Δ", 10.0),
+            glyph("Ο", 20.0),
+            glyph("Σ", 30.0),
+        ],
+    };
+    for query in ["οδος", "οδοσ", "ΟΔΟΣ", "οΔοΣ"] {
+        assert_eq!(
+            search_page(&uppercase, query, false),
+            vec![[0.0, 0.0, 40.0, 10.0]],
+            "query {query:?}"
+        );
+    }
+    assert!(search_page(&uppercase, "οδος", true).is_empty());
+
+    let lowercase = PageText {
+        text: "λογος".to_string(),
+        glyphs: vec![
+            glyph("λ", 0.0),
+            glyph("ο", 10.0),
+            glyph("γ", 20.0),
+            glyph("ο", 30.0),
+            glyph("ς", 40.0),
+        ],
+    };
+    for query in ["ΛΟΓΟΣ", "λογοσ", "λογος"] {
+        assert_eq!(
+            search_page(&lowercase, query, false),
+            vec![[0.0, 0.0, 50.0, 10.0]],
+            "query {query:?}"
+        );
+    }
+}
+
+#[test]
+fn export_page_images_rejects_duplicate_destinations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let png = tmp.path().join("photo.png");
+    write_png_320x200(&png);
+    let out_dir = tmp.path().join("out");
+    fs::create_dir(&out_dir).unwrap();
+
+    let mut set = PageSet::new();
+    let info = probe_source(&png).unwrap();
+    let source = set.add_source(info);
+    set.insert_source(source, None, None).unwrap();
+    set.insert_source(source, None, None).unwrap();
+    assert_eq!(set.page_count(), 2);
+
+    let err = export_page_images(
+        &set,
+        &[0, 1],
+        ExportScale::Original,
+        ImageExportFormat::Png,
+        &out_dir,
+        "{name}",
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Value);
+    assert!(err.message.contains("duplicate"), "{}", err.message);
+    let leftovers: Vec<String> = fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed export must not write files: {leftovers:?}"
+    );
+
+    let paths = export_page_images(
+        &set,
+        &[0, 1],
+        ExportScale::Original,
+        ImageExportFormat::Png,
+        &out_dir,
+        "{name}-{n}",
+    )
+    .unwrap();
+    assert_eq!(
+        paths,
+        vec![out_dir.join("photo-1.png"), out_dir.join("photo-2.png")]
+    );
+}

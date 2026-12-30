@@ -88,7 +88,11 @@ def check(expected: str | None = None) -> list[str]:
         errors.append(f"tag/expected version '{expected}' != canonical '{version}'")
     if workspace_version() != version:
         errors.append(f"workspace Cargo.toml version '{workspace_version()}' != canonical '{version}'")
-    for name, lock_version in workspace_lock_versions().items():
+    lock_versions = workspace_lock_versions()
+    for name in WORKSPACE_PACKAGES:
+        if name not in lock_versions:
+            errors.append(f"Cargo.lock is missing workspace package '{name}'")
+    for name, lock_version in lock_versions.items():
         if lock_version != version:
             errors.append(f"Cargo.lock {name} version '{lock_version}' != canonical '{version}'")
     pyproject = PYPROJECT.read_text(encoding="utf-8")

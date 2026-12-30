@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use page2bit_platform::process::{run_with_json_progress, ChildProgress};
 use page2bit_render::docx::render_docx_mode_bytes;
@@ -78,6 +79,17 @@ impl TargetFormat {
 
 /// `<stem>.<ext>` next to `source`; collisions become `<stem> (2).<ext>`, etc.
 pub fn unique_output_path(source: &Path, format: TargetFormat) -> PathBuf {
+    unique_output_path_avoiding(source, format, |_| false)
+}
+
+/// Like [`unique_output_path`], but also skips paths for which `taken`
+/// returns true (e.g. targets reserved by queued jobs that have not written
+/// their output yet).
+pub fn unique_output_path_avoiding(
+    source: &Path,
+    format: TargetFormat,
+    taken: impl Fn(&Path) -> bool,
+) -> PathBuf {
     let extension = format.extension();
     let parent = source.parent().unwrap_or_else(|| Path::new(""));
     let stem = source
@@ -86,19 +98,36 @@ pub fn unique_output_path(source: &Path, format: TargetFormat) -> PathBuf {
         .filter(|stem| !stem.is_empty())
         .unwrap_or_else(|| "document".to_string());
     let first = parent.join(format!("{stem}.{extension}"));
-    if !first.exists() {
+    if !first.exists() && !taken(&first) {
         return first;
     }
     let mut counter: u32 = 2;
     loop {
         let candidate = parent.join(format!("{stem} ({counter}).{extension}"));
-        if !candidate.exists() {
+        if !candidate.exists() && !taken(&candidate) {
             return candidate;
         }
         counter = counter.saturating_add(1);
         if counter == u32::MAX {
             return candidate;
         }
+    }
+}
+
+/// Wait up to `timeout` for a worker thread to finish; returns whether it
+/// exited. A timed-out handle is detached.
+pub fn join_thread_with_timeout(handle: thread::JoinHandle<()>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if handle.is_finished() {
+            let _ = handle.join();
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(10)));
     }
 }
 
@@ -230,6 +259,7 @@ pub struct ConversionJob {
     pub state: JobState,
     updates: Receiver<JobUpdate>,
     sender: Option<Sender<JobUpdate>>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl ConversionJob {
@@ -255,6 +285,7 @@ impl ConversionJob {
             state: JobState::Preparing,
             updates,
             sender: Some(sender),
+            worker: None,
         })
     }
 
@@ -282,6 +313,16 @@ impl ConversionJob {
 
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Request cancellation and wait bounded for the worker thread to kill
+    /// any child tree and exit.
+    pub fn cancel_and_wait(&mut self, timeout: Duration) -> bool {
+        self.request_cancel();
+        match self.worker.take() {
+            Some(handle) => join_thread_with_timeout(handle, timeout),
+            None => true,
+        }
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -332,8 +373,12 @@ impl ConversionJob {
                 };
                 let _ = sender.send(update);
             });
-        if let Err(err) = spawned {
-            self.state = JobState::Failed(format!("не удалось запустить поток конвертации: {err}"));
+        match spawned {
+            Ok(handle) => self.worker = Some(handle),
+            Err(err) => {
+                self.state =
+                    JobState::Failed(format!("не удалось запустить поток конвертации: {err}"));
+            }
         }
         self
     }
@@ -395,8 +440,12 @@ impl ConversionJob {
                 let _ = fs::remove_dir_all(&out_dir);
                 let _ = sender.send(update);
             });
-        if let Err(err) = spawned {
-            self.state = JobState::Failed(format!("не удалось запустить поток конвертации: {err}"));
+        match spawned {
+            Ok(handle) => self.worker = Some(handle),
+            Err(err) => {
+                self.state =
+                    JobState::Failed(format!("не удалось запустить поток конвертации: {err}"));
+            }
         }
         self
     }
@@ -409,9 +458,8 @@ pub fn spawn_cached_conversion(
     format: TargetFormat,
     target: PathBuf,
     document: Document,
-) -> ConversionJob {
+) -> Result<ConversionJob, String> {
     let cancel = Arc::new(AtomicBool::new(false));
-    let job = ConversionJob::new_preparing(id, label, format, target, cancel)
-        .expect("failed to create conversion job temp dir");
-    job.start_cached(document)
+    let job = ConversionJob::new_preparing(id, label, format, target, cancel)?;
+    Ok(job.start_cached(document))
 }

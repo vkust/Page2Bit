@@ -246,6 +246,82 @@ fn progress_flag_and_broken_image() {
 }
 
 #[test]
+fn cli_migrates_complete_legacy_unidoc_pack_before_engine_lookup() {
+    if !cfg!(windows) {
+        eprintln!("skipping: legacy migration is Windows-only");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy = tmp.path().join("PdfToAll").join("unidoc");
+    fs::create_dir_all(legacy.join("models")).unwrap();
+    fs::write(legacy.join("unidoc-engine.exe"), b"MZ fake engine").unwrap();
+    fs::write(
+        legacy.join("models").join("manifest.json"),
+        br#"{"version": 1, "models": []}"#,
+    )
+    .unwrap();
+    fs::write(legacy.join("VERSION"), b"0.2.8\n").unwrap();
+
+    let output = Command::new(binary())
+        .arg("engines")
+        .env("LOCALAPPDATA", tmp.path())
+        .env_remove("PAGE2BIT_UNIDOC_DIR")
+        .env_remove("PDFTOALL_UNIDOC_DIR")
+        .env_remove("UNIDOC_ENGINE_BIN")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "engines failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("unidoc") && stdout.contains("available"),
+        "CLI did not resolve migrated legacy pack: {stdout:?}"
+    );
+    let migrated = tmp
+        .path()
+        .join("Page2Bit")
+        .join("unidoc")
+        .join("unidoc-engine.exe");
+    assert!(migrated.is_file(), "legacy pack was not migrated");
+    assert!(legacy.join("unidoc-engine.exe").is_file());
+
+    // An explicit directory override disables migration and is used as-is.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let legacy2 = tmp2.path().join("PdfToAll").join("unidoc");
+    fs::create_dir_all(legacy2.join("models")).unwrap();
+    fs::write(legacy2.join("unidoc-engine.exe"), b"MZ fake engine").unwrap();
+    fs::write(
+        legacy2.join("models").join("manifest.json"),
+        br#"{"version": 1, "models": []}"#,
+    )
+    .unwrap();
+    fs::write(legacy2.join("VERSION"), b"0.2.8\n").unwrap();
+    let custom = tmp2.path().join("custom-unidoc");
+    fs::create_dir_all(&custom).unwrap();
+    fs::write(custom.join("unidoc-engine.exe"), b"MZ fake engine").unwrap();
+    let output = Command::new(binary())
+        .arg("engines")
+        .env("LOCALAPPDATA", tmp2.path())
+        .env("PAGE2BIT_UNIDOC_DIR", &custom)
+        .env_remove("PDFTOALL_UNIDOC_DIR")
+        .env_remove("UNIDOC_ENGINE_BIN")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "engines failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !tmp2.path().join("Page2Bit").join("unidoc").exists(),
+        "override must disable legacy migration"
+    );
+}
+
+#[test]
 fn invalid_arguments_and_default_out_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let png = tmp.path().join("photo.png");

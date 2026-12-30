@@ -1,7 +1,8 @@
 //! Install/update/remove the standalone UniDoc engine pack.
 //!
-//! Mirrors `src/pdftoall/unidoc_pack.py`: status without network, verified
-//! download, safe extraction, atomic replace and removal. The pack lives at
+//! Rust port of the Python `src/pdftoall/unidoc_pack.py` behavior: status
+//! without network, verified download, safe extraction, atomic replace and
+//! removal. The pack lives at
 //! `%LOCALAPPDATA%\Page2Bit\unidoc` on Windows (`~/.local/share/page2bit/unidoc`
 //! elsewhere), overridable by `PAGE2BIT_UNIDOC_DIR` (preferred) or the legacy
 //! `PDFTOALL_UNIDOC_DIR`.
@@ -11,6 +12,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -569,12 +571,21 @@ fn emit(progress: &mut PackProgress<'_>, value: Value) {
     }
 }
 
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(PdftoallError::pack("UniDoc pack installation cancelled"));
+    }
+    Ok(())
+}
+
 fn download_pack(
     url: &str,
     dest: &Path,
     expected_sha: &str,
     progress: &mut PackProgress<'_>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<()> {
+    check_cancel(cancel)?;
     let is_file = url.to_lowercase().starts_with("file:");
     let mut output = File::create(dest)
         .map_err(|err| PdftoallError::pack(format!("failed to download UniDoc pack: {err}")))?;
@@ -596,6 +607,7 @@ fn download_pack(
         }
         let mut buffer = [0u8; 64 * 1024];
         loop {
+            check_cancel(cancel)?;
             let read = source.read(&mut buffer).map_err(|err| {
                 PdftoallError::pack(format!("failed to download UniDoc pack: {err}"))
             })?;
@@ -654,6 +666,7 @@ fn download_pack(
         let mut reader = response.body_mut().as_reader();
         let mut buffer = [0u8; 64 * 1024];
         loop {
+            check_cancel(cancel)?;
             let read = reader.read(&mut buffer).map_err(|err| {
                 PdftoallError::pack(format!("failed to download UniDoc pack: {err}"))
             })?;
@@ -718,7 +731,13 @@ pub fn validate_zip_name(name: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-fn extract_zip(archive_path: &Path, dest: &Path, progress: &mut PackProgress<'_>) -> Result<()> {
+fn extract_zip(
+    archive_path: &Path,
+    dest: &Path,
+    progress: &mut PackProgress<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    check_cancel(cancel)?;
     let file = File::open(archive_path)
         .map_err(|err| PdftoallError::pack(format!("failed to open UniDoc pack: {err}")))?;
     let mut archive = ZipArchive::new(file)
@@ -794,6 +813,7 @@ fn extract_zip(archive_path: &Path, dest: &Path, progress: &mut PackProgress<'_>
     );
     let mut written: u64 = 0;
     for (index, name) in validated {
+        check_cancel(cancel)?;
         let target = absolute_path(&dest_root.join(&name));
         if target != dest_root && !target.starts_with(&dest_root) {
             return Err(PdftoallError::pack(format!(
@@ -823,6 +843,7 @@ fn extract_zip(archive_path: &Path, dest: &Path, progress: &mut PackProgress<'_>
         })?;
         let mut buffer = [0u8; 64 * 1024];
         loop {
+            check_cancel(cancel)?;
             let read = entry.read(&mut buffer).map_err(|err| {
                 PdftoallError::pack(format!(
                     "failed to extract UniDoc pack entry '{name}': {err}"
@@ -894,7 +915,24 @@ fn replace_install_dir(staging: &Path, target: &Path) -> io::Result<()> {
 }
 
 /// Download, verify, safely extract and atomically install the UniDoc pack.
-pub fn install_unidoc_pack(mut progress: PackProgress<'_>) -> Result<UnidocStatus> {
+pub fn install_unidoc_pack(progress: PackProgress<'_>) -> Result<UnidocStatus> {
+    install_unidoc_pack_inner(progress, None)
+}
+
+/// Like [`install_unidoc_pack`], but polls `cancel` during download/extraction
+/// and removes the work directory before returning after cancellation.
+pub fn install_unidoc_pack_cancellable(
+    progress: PackProgress<'_>,
+    cancel: &AtomicBool,
+) -> Result<UnidocStatus> {
+    install_unidoc_pack_inner(progress, Some(cancel))
+}
+
+fn install_unidoc_pack_inner(
+    mut progress: PackProgress<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<UnidocStatus> {
+    check_cancel(cancel)?;
     require_windows("installation")?;
     let url = resolve_url()?;
     let expected_sha = resolve_sha256()?;
@@ -928,8 +966,10 @@ pub fn install_unidoc_pack(mut progress: PackProgress<'_>) -> Result<UnidocStatu
         PdftoallError::pack(format!("failed to create UniDoc staging directory: {err}"))
     })?;
 
-    download_pack(&url, &archive, &expected_sha, &mut progress)?;
-    extract_zip(&archive, &staging, &mut progress)?;
+    download_pack(&url, &archive, &expected_sha, &mut progress, cancel)?;
+    check_cancel(cancel)?;
+    extract_zip(&archive, &staging, &mut progress, cancel)?;
+    check_cancel(cancel)?;
     let errors = layout_errors(&staging, true);
     if !errors.is_empty() {
         return Err(PdftoallError::pack(format!(
@@ -942,6 +982,7 @@ pub fn install_unidoc_pack(mut progress: PackProgress<'_>) -> Result<UnidocStatu
         format!("{UNIDOC_PACK_VERSION}\n"),
     )
     .map_err(|err| PdftoallError::pack(format!("failed to write UniDoc VERSION: {err}")))?;
+    check_cancel(cancel)?;
     emit(
         &mut progress,
         json!({"stage": "install", "path": target.to_string_lossy()}),

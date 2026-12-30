@@ -22,7 +22,7 @@ use page2bit_core::pdf_view::{
     search_page, ExportScale, ImageExportFormat, PageText, RenderedPage,
 };
 use page2bit_core::unidoc_pack::{
-    install_unidoc_pack, unidoc_status, UnidocStatus, UNIDOC_PACK_VERSION,
+    install_unidoc_pack_cancellable, unidoc_status, UnidocStatus, UNIDOC_PACK_VERSION,
 };
 use page2bit_platform::instance::{InstanceRequest, InstanceServer};
 use page2bit_platform::process::{run_with_json_progress, ChildProgress};
@@ -30,8 +30,8 @@ use page2bit_render::model::Document;
 use page2bit_viewer::cache::{CacheKey, TextCacheKey};
 use page2bit_viewer::convert_action::{convert_request_from_instance, ConvertRequest};
 use page2bit_viewer::jobs::{
-    render_document_bytes, spawn_cached_conversion, unique_output_path, write_bytes_atomic,
-    ConversionJob, JobState, TargetFormat,
+    join_thread_with_timeout, render_document_bytes, spawn_cached_conversion,
+    unique_output_path_avoiding, write_bytes_atomic, ConversionJob, JobState, TargetFormat,
 };
 use page2bit_viewer::ocr::{
     choose_conversion_source, map_install_progress, map_ocr_pages, search_ocr_text,
@@ -76,6 +76,8 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 const TEXT_DRAG_THRESHOLD_PX: f32 = 4.0;
 const SCROLL_MATCH_MARGIN_PX: f32 = 24.0;
 const EMPTY_STATE_ICON_SIZE: f32 = 18.0;
+/// Bounded wait for background OCR/conversion/install workers on window close.
+const BACKGROUND_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const INPUT_EXTENSIONS: [&str; 9] = [
     "pdf", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif",
 ];
@@ -242,6 +244,8 @@ struct InstallModal {
     phase: InstallPhase,
     updates: Option<Receiver<InstallUpdate>>,
     pending: Option<PendingAfterInstall>,
+    cancel: Option<Arc<AtomicBool>>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 enum InstallUpdate {
@@ -269,6 +273,7 @@ struct OcrAction {
     cancel: Arc<AtomicBool>,
     phase: OcrPhase,
     updates: Option<Receiver<OcrUpdate>>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 enum OcrUpdate {
@@ -293,6 +298,7 @@ struct RegionOcrAction {
     cancel: Arc<AtomicBool>,
     phase: OcrPhase,
     updates: Option<Receiver<OcrUpdate>>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 struct RegionOcrResult {
@@ -1473,7 +1479,7 @@ impl Page2BitApp {
         json_out: PathBuf,
         cancel: Arc<AtomicBool>,
         sender: mpsc::Sender<OcrUpdate>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<thread::JoinHandle<()>> {
         let program = Self::child_program();
         thread::Builder::new()
             .name("page2bit-ocr".to_string())
@@ -1508,7 +1514,6 @@ impl Page2BitApp {
                 };
                 let _ = sender.send(update);
             })
-            .map(|_| ())
     }
 
     fn background_modal_open(&self) -> bool {
@@ -1598,7 +1603,13 @@ impl Page2BitApp {
         } else {
             format!("Страниц: {}", indices.len())
         };
-        let job = spawn_cached_conversion(id, label, format, target, document);
+        let job = match spawn_cached_conversion(id, label, format, target, document) {
+            Ok(job) => job,
+            Err(message) => {
+                self.show_error(format!("Не удалось создать задачу конвертации:\n{message}"));
+                return false;
+            }
+        };
         self.conversion_jobs.push(job);
         self.notice = Some(format!("Экспорт в {}…", format.label()));
         true
@@ -1684,6 +1695,8 @@ impl Page2BitApp {
             phase: InstallPhase::Prompt,
             updates: None,
             pending,
+            cancel: None,
+            thread: None,
         });
     }
 
@@ -1743,6 +1756,7 @@ impl Page2BitApp {
             cancel: Arc::new(AtomicBool::new(false)),
             phase: OcrPhase::Preparing,
             updates: None,
+            thread: None,
         });
         let request_id = self.alloc_request_id();
         self.pending_writes.insert(
@@ -1778,9 +1792,16 @@ impl Page2BitApp {
             stage: "Запуск…".to_string(),
         };
         let cancel = Arc::clone(&action.cancel);
-        if let Err(err) = Self::spawn_parse_child(subset, json_out, cancel, sender) {
-            self.ocr_action = None;
-            self.show_error(format!("Не удалось запустить распознавание:\n{err}"));
+        match Self::spawn_parse_child(subset, json_out, cancel, sender) {
+            Ok(handle) => {
+                if let Some(action) = self.ocr_action.as_mut() {
+                    action.thread = Some(handle);
+                }
+            }
+            Err(err) => {
+                self.ocr_action = None;
+                self.show_error(format!("Не удалось запустить распознавание:\n{err}"));
+            }
         }
     }
 
@@ -1811,9 +1832,12 @@ impl Page2BitApp {
         let Some(update) = terminal else {
             return;
         };
-        let Some(action) = self.ocr_action.take() else {
+        let Some(mut action) = self.ocr_action.take() else {
             return;
         };
+        if let Some(handle) = action.thread.take() {
+            join_thread_with_timeout(handle, Duration::from_secs(1));
+        }
         match update {
             OcrUpdate::Completed(document) => match map_ocr_pages(document, &action.page_ids) {
                 Ok(mapped) => {
@@ -2059,6 +2083,7 @@ impl Page2BitApp {
             cancel: Arc::new(AtomicBool::new(false)),
             phase: OcrPhase::Preparing,
             updates: None,
+            thread: None,
         });
         self.send_region_render(worker_page, rect_display_pt, dpi, RegionRequest::Ocr);
         self.notice = Some("Подготовка распознавания области…".to_string());
@@ -2158,11 +2183,18 @@ impl Page2BitApp {
         };
         match prepared {
             Ok((input, json_out, cancel, sender)) => {
-                if let Err(err) = Self::spawn_parse_child(input, json_out, cancel, sender) {
-                    self.region_ocr_action = None;
-                    self.show_error(format!(
-                        "Не удалось запустить распознавание области:\n{err}"
-                    ));
+                match Self::spawn_parse_child(input, json_out, cancel, sender) {
+                    Ok(handle) => {
+                        if let Some(action) = self.region_ocr_action.as_mut() {
+                            action.thread = Some(handle);
+                        }
+                    }
+                    Err(err) => {
+                        self.region_ocr_action = None;
+                        self.show_error(format!(
+                            "Не удалось запустить распознавание области:\n{err}"
+                        ));
+                    }
                 }
             }
             Err(message) => {
@@ -2201,9 +2233,12 @@ impl Page2BitApp {
         let Some(update) = terminal else {
             return;
         };
-        let Some(action) = self.region_ocr_action.take() else {
+        let Some(mut action) = self.region_ocr_action.take() else {
             return;
         };
+        if let Some(handle) = action.thread.take() {
+            join_thread_with_timeout(handle, Duration::from_secs(1));
+        }
         drop(action);
         match update {
             OcrUpdate::Completed(document) => {
@@ -2485,7 +2520,13 @@ impl Page2BitApp {
             };
             let id = self.alloc_job_id();
             let label = conversion_job_label(&indices, self.tabs[index].session.page_count());
-            let job = spawn_cached_conversion(id, label, format, target, document);
+            let job = match spawn_cached_conversion(id, label, format, target, document) {
+                Ok(job) => job,
+                Err(message) => {
+                    self.show_error(format!("Не удалось создать задачу конвертации:\n{message}"));
+                    return;
+                }
+            };
             self.conversion_jobs.push(job);
             self.notice = Some(format!("Конвертация в {}…", format.label()));
             return;
@@ -2577,6 +2618,27 @@ impl Page2BitApp {
         self.notice = Some(format!("Подготовка конвертации в {}…", format.label()));
     }
 
+    /// Whether an output path is already reserved by an active conversion job
+    /// or a pending post-install request (so concurrent ConvertTo requests get
+    /// distinct targets).
+    fn target_reserved(&self, path: &Path) -> bool {
+        if self
+            .conversion_jobs
+            .iter()
+            .any(|job| job.is_active() && same_file_path(&job.target, path))
+        {
+            return true;
+        }
+        self.install_modal
+            .as_ref()
+            .and_then(|modal| modal.pending.as_ref())
+            .is_some_and(|pending| match pending {
+                PendingAfterInstall::Convert { target, .. }
+                | PendingAfterInstall::ConvertFile { target, .. } => same_file_path(target, path),
+                _ => false,
+            })
+    }
+
     /// Start a whole-file conversion requested by `--convert-to`, the context
     /// menu or another instance. Output goes next to the source via
     /// [`unique_output_path`]; a missing UniDoc pack opens the explicit install
@@ -2594,7 +2656,8 @@ impl Page2BitApp {
             ));
             return;
         }
-        let target = unique_output_path(&path, format);
+        let target =
+            unique_output_path_avoiding(&path, format, |candidate| self.target_reserved(candidate));
         let status = unidoc_status();
         self.unidoc_status = status.clone();
         if !status.installed {
@@ -2682,6 +2745,8 @@ impl Page2BitApp {
             .and_then(|modal| modal.pending.clone());
         let (sender, receiver) = mpsc::channel();
         let progress_sender = sender.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel);
         let spawned = thread::Builder::new()
             .name("page2bit-unidoc-install".to_string())
             .spawn(move || {
@@ -2689,11 +2754,12 @@ impl Page2BitApp {
                     let (fraction, stage) = map_install_progress(value);
                     let _ = progress_sender.send(InstallUpdate::Progress { fraction, stage });
                 };
-                let result = install_unidoc_pack(Some(&mut progress)).map_err(|err| err.message);
+                let result = install_unidoc_pack_cancellable(Some(&mut progress), &thread_cancel)
+                    .map_err(|err| err.message);
                 let _ = sender.send(InstallUpdate::Finished(result));
             });
         match spawned {
-            Ok(_) => {
+            Ok(handle) => {
                 self.install_modal = Some(InstallModal {
                     phase: InstallPhase::Installing {
                         fraction: 0.0,
@@ -2701,6 +2767,8 @@ impl Page2BitApp {
                     },
                     updates: Some(receiver),
                     pending,
+                    cancel: Some(cancel),
+                    thread: Some(handle),
                 });
             }
             Err(err) => {
@@ -2738,6 +2806,10 @@ impl Page2BitApp {
         };
         if let Some(modal) = self.install_modal.as_mut() {
             modal.updates = None;
+            modal.cancel = None;
+            if let Some(handle) = modal.thread.take() {
+                join_thread_with_timeout(handle, Duration::from_secs(1));
+            }
             match result {
                 Ok(status) => {
                     self.unidoc_status = status;
@@ -3361,17 +3433,25 @@ impl Page2BitApp {
         self.pump_insert_batches();
     }
 
-    fn reload_tabs_referencing(&mut self, path: &Path) {
-        let tab_ids: Vec<u64> = self
-            .tabs
-            .iter()
-            .filter(|tab| {
-                tab.source_paths()
-                    .iter()
-                    .any(|source| same_file_path(source, path))
-            })
-            .map(|tab| tab.id)
-            .collect();
+    /// Reload referencing tabs after `path` was rewritten. Dirty referencing
+    /// tabs are never reloaded silently (that would discard unsaved edits);
+    /// their titles are returned so the caller can inform the user.
+    fn reload_tabs_referencing(&mut self, path: &Path) -> Vec<String> {
+        let mut tab_ids: Vec<u64> = Vec::new();
+        let mut skipped_dirty: Vec<String> = Vec::new();
+        for tab in &self.tabs {
+            if tab
+                .source_paths()
+                .iter()
+                .any(|source| same_file_path(source, path))
+            {
+                if tab.session.dirty() {
+                    skipped_dirty.push(tab.title.clone());
+                } else {
+                    tab_ids.push(tab.id);
+                }
+            }
+        }
         for tab_id in tab_ids {
             let request_id = self.alloc_request_id();
             if let Some(index) = self.find_tab_index(tab_id) {
@@ -3391,6 +3471,7 @@ impl Page2BitApp {
                 request_id,
             });
         }
+        skipped_dirty
     }
 
     fn on_reload_probed(
@@ -3446,9 +3527,21 @@ impl Page2BitApp {
                 Ok(()) => {
                     self.notice = Some(format!("Страницы сохранены: {}", out.display()));
                     // Extract normally writes a new file; if the user chose a
-                    // path that is also a session source, keep the session
-                    // consistent by reloading it from the new contents.
-                    self.reload_tabs_referencing(&out);
+                    // path that is also a session source, keep clean sessions
+                    // consistent by reloading them from the new contents while
+                    // never discarding edits in dirty tabs.
+                    let skipped = self.reload_tabs_referencing(&out);
+                    if !skipped.is_empty() {
+                        self.show_error(format!(
+                            "Файл записан: {}\nВкладки с несохранёнными изменениями не перезагружены (их правки сохранены относительно старой версии файла):\n{}",
+                            out.display(),
+                            skipped
+                                .iter()
+                                .map(|title| format!("• {title}"))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        ));
+                    }
                 }
                 Err(message) => {
                     self.show_error(format!(
@@ -3483,6 +3576,7 @@ impl Page2BitApp {
                             if self.close_after_save.is_empty() {
                                 self.close_window_after_saves = false;
                                 if self.dirty_tab_ids().is_empty() {
+                                    self.shutdown_background_tasks();
                                     self.close_all_tabs();
                                     ctx.send_viewport_cmd(ViewportCommand::Close);
                                 } else {
@@ -3501,8 +3595,21 @@ impl Page2BitApp {
                     } else {
                         // Overwriting a file that this (or another) tab uses
                         // as a source invalidates old page references, so
-                        // rebuild those tabs from the freshly written PDF.
-                        self.reload_tabs_referencing(&path);
+                        // rebuild clean referencing tabs from the freshly
+                        // written PDF. Dirty referencing tabs keep their
+                        // unsaved edits and are never reloaded silently.
+                        let skipped = self.reload_tabs_referencing(&path);
+                        if !skipped.is_empty() {
+                            self.show_error(format!(
+                                "Файл сохранён: {}\nВкладки с несохранёнными изменениями не перезагружены (их правки сохранены относительно старой версии файла):\n{}\nСохраните их как новый файл (Ctrl+Shift+S).",
+                                path.display(),
+                                skipped
+                                    .iter()
+                                    .map(|title| format!("• {title}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            ));
+                        }
                     }
                 }
             },
@@ -3553,6 +3660,51 @@ impl Page2BitApp {
         self.pump_insert_batches();
     }
 
+    /// Cancel every background OCR/conversion/install worker, wait bounded for
+    /// their threads to kill child process trees, then drop owned temporary
+    /// directories. Idempotent; called from every window-close path and from
+    /// `on_exit`/`Drop` as a safety net.
+    fn shutdown_background_tasks(&mut self) {
+        if let Some(action) = self.ocr_action.as_ref() {
+            action.cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(action) = self.region_ocr_action.as_ref() {
+            action.cancel.store(true, Ordering::SeqCst);
+        }
+        for job in &self.conversion_jobs {
+            job.request_cancel();
+        }
+        if let Some(modal) = self.install_modal.as_ref() {
+            if let Some(cancel) = &modal.cancel {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Some(mut action) = self.ocr_action.take() {
+            if let Some(handle) = action.thread.take() {
+                join_thread_with_timeout(handle, BACKGROUND_SHUTDOWN_TIMEOUT);
+            }
+            drop(action);
+        }
+        if let Some(mut action) = self.region_ocr_action.take() {
+            if let Some(handle) = action.thread.take() {
+                join_thread_with_timeout(handle, BACKGROUND_SHUTDOWN_TIMEOUT);
+            }
+            drop(action);
+        }
+        for mut job in self.conversion_jobs.drain(..) {
+            job.cancel_and_wait(BACKGROUND_SHUTDOWN_TIMEOUT);
+            drop(job);
+        }
+        if let Some(mut modal) = self.install_modal.take() {
+            if let Some(handle) = modal.thread.take() {
+                join_thread_with_timeout(handle, BACKGROUND_SHUTDOWN_TIMEOUT);
+            }
+            drop(modal);
+        }
+        // Drop any temporary materialized print PDFs.
+        self.pending_prints.clear();
+    }
+
     fn request_close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() || self.close_prompt.is_some() {
             return;
@@ -3572,7 +3724,9 @@ impl Page2BitApp {
             return;
         }
         if self.dirty_tab_ids().is_empty() {
-            // Nothing unsaved: let the window close.
+            // Nothing unsaved: cancel/wait for background children, drop their
+            // temporary directories, then let the window close.
+            self.shutdown_background_tasks();
             return;
         }
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -3709,6 +3863,7 @@ impl Page2BitApp {
             CloseTarget::Window => {
                 self.close_window_after_saves = false;
                 self.close_after_save.clear();
+                self.shutdown_background_tasks();
                 self.close_all_tabs();
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -3785,6 +3940,13 @@ impl Page2BitApp {
         let Some(index) = self.find_tab_index(tab_id) else {
             return;
         };
+        // Only keep focus on the opened tab if it is still the active tab; a
+        // late probe completion must not steal focus from a tab the user
+        // switched to while the open was loading.
+        let is_active_tab = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.id == tab_id);
         match result {
             Ok(info) => {
                 let outcome = self.tabs[index].complete_probe(info);
@@ -3793,7 +3955,9 @@ impl Page2BitApp {
                         if let Some(tab) = self.tabs.get_mut(index) {
                             tab.path = Some(path);
                         }
-                        self.active = index;
+                        if is_active_tab {
+                            self.active = index;
+                        }
                         self.pump_insert_batches();
                     }
                     Err(message) => {
@@ -4860,6 +5024,16 @@ impl eframe::App for Page2BitApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.update_ui(ui);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_background_tasks();
+    }
+}
+
+impl Drop for Page2BitApp {
+    fn drop(&mut self) {
+        self.shutdown_background_tasks();
+    }
 }
 
 impl Page2BitApp {
@@ -5124,7 +5298,6 @@ impl Page2BitApp {
                 render_status_bar(&mut status_ui, &status);
             });
 
-        self.show_error_dialog(&ctx);
         self.show_close_prompt(&ctx);
         self.show_recognize_choice(&ctx);
         self.show_ocr_modal(&ctx);
@@ -5134,6 +5307,9 @@ impl Page2BitApp {
         self.show_region_ocr_result_modal(&ctx);
         self.show_region_save_dialog(&ctx);
         self.show_page_export_dialog(&ctx);
+        // Draw the error modal last so errors raised from result/save/export
+        // dialogs are never hidden behind them.
+        self.show_error_dialog(&ctx);
 
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -8612,6 +8788,7 @@ mod tests {
                 stage: "parse".to_string(),
             },
             updates: Some(rx),
+            thread: None,
         };
         (action, tx)
     }
@@ -8780,6 +8957,8 @@ mod tests {
             },
             updates: Some(rx),
             pending: Some(pending),
+            cancel: None,
+            thread: None,
         });
         tx.send(InstallUpdate::Progress {
             fraction: 0.4,
@@ -8856,6 +9035,8 @@ mod tests {
             },
             updates: Some(rx),
             pending: Some(pending),
+            cancel: None,
+            thread: None,
         });
         tx.send(InstallUpdate::Finished(Err("SHA-256 mismatch".to_string())))
             .unwrap();
@@ -9316,6 +9497,7 @@ mod tests {
                 cancel: Arc::new(AtomicBool::new(false)),
                 phase: OcrPhase::Preparing,
                 updates: Some(rx),
+                thread: None,
             },
             tx,
         )
@@ -10064,5 +10246,455 @@ mod tests {
             viewport_commands(&output)
         );
         drop(app);
+    }
+
+    /// Create a saved PDF next to a fresh PNG using the normal Save As flow.
+    fn create_base_pdf(app: &mut Page2BitApp, ctx: &Context, dir: &Path) -> PathBuf {
+        let png_path = dir.join("source.png");
+        png(&png_path, 64, 48, [60, 120, 180, 255]);
+        app.open_path(png_path);
+        assert!(
+            pump_until(app, ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .last()
+                    .is_some_and(|tab| tab.loading_probe.is_none() && tab.session.page_count() == 1)
+            }),
+            "source image did not load: error={:?}",
+            app.error_dialog
+        );
+        let tab_id = app.tabs.last().unwrap().id;
+        let base = dir.join("base.pdf");
+        assert!(app.start_save_to(tab_id, base.clone()));
+        assert!(
+            pump_until(app, ctx, Duration::from_secs(30), |app| {
+                app.pending_writes.is_empty()
+                    && app.pending_reloads.is_empty()
+                    && app.error_dialog.is_none()
+                    && app
+                        .tabs
+                        .last()
+                        .is_some_and(|tab| tab.loading_probe.is_none() && !tab.session.dirty())
+            }),
+            "base PDF save did not finish: error={:?}",
+            app.error_dialog
+        );
+        let index = app.find_tab_index(tab_id).expect("source tab");
+        app.close_tab(index);
+        base
+    }
+
+    #[test]
+    fn save_over_source_preserves_cached_ocr_and_resets_history() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !page2bit_core::pdfium::pdfium_available() {
+            eprintln!("skipping save-over-source OCR test: PDFium library not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(Vec::new());
+        let base = create_base_pdf(&mut app, &ctx, temp.path());
+
+        app.open_path(base.clone());
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.loading_probe.is_none() && tab.session.page_count() == 1)
+            }),
+            "base PDF did not load: error={:?}",
+            app.error_dialog
+        );
+        let tab_id = app.tabs[0].id;
+        let page_id = app.tabs[0].session.pages()[0].id;
+        app.tabs[0]
+            .session
+            .set_ocr(page_id, ocr_test_page("OCR survives save over source"));
+        app.tabs[0].selection.click(0, false, false);
+        app.rotate_selected_pages(90);
+        assert!(app.tabs[0].session.dirty());
+        let epoch_before = app.tabs[0].text_epoch;
+
+        assert!(app.start_save_to(tab_id, base.clone()));
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.pending_writes.is_empty()
+                    && app.pending_reloads.is_empty()
+                    && app.tabs.first().is_some_and(|tab| {
+                        tab.loading_probe.is_none()
+                            && !tab.session.dirty()
+                            && tab.text_epoch > epoch_before
+                    })
+            }),
+            "save-over-source reload did not finish: error={:?}",
+            app.error_dialog
+        );
+        assert!(app.error_dialog.is_none(), "error: {:?}", app.error_dialog);
+        {
+            let tab = &app.tabs[0];
+            assert_eq!(tab.session.page_count(), 1);
+            assert_eq!(tab.session.pages()[0].rotation, 90);
+            assert!(tab.selection.selected().is_empty());
+            let page = tab
+                .session
+                .ocr_for_page_index(0)
+                .expect("OCR must survive save-over-source reload");
+            assert!(page_plain_text(page).contains("OCR survives save over source"));
+        }
+        // Reload starts a fresh undo history.
+        assert!(!app.tabs[0].session.undo());
+
+        // Cached OCR can still be converted directly without re-recognizing.
+        let cached_out = temp.path().join("from-cache.md");
+        app.start_conversion_indices(tab_id, vec![0], TargetFormat::Md, cached_out.clone(), true);
+        assert_eq!(app.conversion_jobs.len(), 1);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.conversion_jobs
+                    .first()
+                    .is_some_and(|job| job.is_terminal())
+            }),
+            "cached OCR conversion stuck: {:?}",
+            app.conversion_jobs.first().map(|job| job.state.clone())
+        );
+        assert_eq!(
+            app.conversion_jobs[0].state,
+            JobState::Done {
+                target: cached_out.clone()
+            }
+        );
+        let markdown = std::fs::read_to_string(&cached_out).unwrap();
+        assert!(
+            markdown.contains("OCR survives save over source"),
+            "cached OCR text missing from conversion: {markdown}"
+        );
+    }
+
+    #[test]
+    fn save_over_source_skips_dirty_referencing_tabs_and_reloads_clean_ones() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !page2bit_core::pdfium::pdfium_available() {
+            eprintln!("skipping dirty-tab reload test: PDFium library not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(Vec::new());
+        let base = create_base_pdf(&mut app, &ctx, temp.path());
+
+        for _ in 0..3 {
+            app.open_path(base.clone());
+        }
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.tabs.len() == 3
+                    && app
+                        .tabs
+                        .iter()
+                        .all(|tab| tab.loading_probe.is_none() && tab.session.page_count() == 1)
+            }),
+            "three referencing tabs did not load: error={:?}",
+            app.error_dialog
+        );
+        let tab0_id = app.tabs[0].id;
+        // Make the middle referencing tab dirty with a distinct edit.
+        app.activate_tab(1);
+        app.tabs[1].selection.click(0, false, false);
+        app.rotate_selected_pages(90);
+        assert!(app.tabs[1].session.dirty());
+        assert_eq!(app.tabs[1].session.pages()[0].rotation, 90);
+        app.activate_tab(0);
+        let dirty_generation = app.tabs[1].generation;
+        let clean_generation = app.tabs[2].generation;
+
+        assert!(app.start_save_to(tab0_id, base.clone()));
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(30), |app| {
+                app.pending_writes.is_empty()
+                    && app.pending_reloads.is_empty()
+                    && app
+                        .tabs
+                        .first()
+                        .is_some_and(|tab| tab.loading_probe.is_none())
+                    && app.tabs.get(2).is_some_and(|tab| {
+                        tab.loading_probe.is_none() && tab.generation > clean_generation
+                    })
+            }),
+            "save-over-source reload did not finish: error={:?}",
+            app.error_dialog
+        );
+        let message = app
+            .error_dialog
+            .clone()
+            .expect("user must be told that dirty tabs were not reloaded");
+        assert!(
+            message.contains("несохранёнными") && message.contains("base.pdf"),
+            "unexpected warning: {message}"
+        );
+        // Dirty tab kept its unsaved edit and was not reloaded.
+        assert!(app.tabs[1].session.dirty());
+        assert_eq!(app.tabs[1].session.pages()[0].rotation, 90);
+        assert_eq!(app.tabs[1].generation, dirty_generation);
+        // Clean referencing tabs were reloaded from the written file.
+        assert!(!app.tabs[0].session.dirty());
+        assert!(!app.tabs[2].session.dirty());
+        assert!(app.tabs[2].generation > clean_generation);
+    }
+
+    #[test]
+    fn late_probe_completion_does_not_steal_active_tab() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let first_png = temp.path().join("first.png");
+        let late_png = temp.path().join("late.png");
+        png(&first_png, 64, 48, [200, 40, 40, 255]);
+        png(&late_png, 80, 60, [40, 200, 80, 255]);
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![first_png]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.loading_probe.is_none() && tab.session.page_count() == 1)
+            }),
+            "initial tab did not load: error={:?}",
+            app.error_dialog
+        );
+        app.open_path(late_png);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.tabs[1].loading_probe.is_some());
+        assert_eq!(app.active, 1);
+        // The user switches back to the first tab before the probe completes.
+        app.activate_tab(0);
+        assert_eq!(app.active, 0);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .get(1)
+                    .is_some_and(|tab| tab.loading_probe.is_none() && tab.session.page_count() == 1)
+            }),
+            "late tab did not finish loading: error={:?}",
+            app.error_dialog
+        );
+        assert_eq!(app.active, 0, "late probe completion stole focus");
+        assert!(app.error_dialog.is_none());
+    }
+
+    fn write_fake_installed_unidoc(dir: &Path) {
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        for name in [
+            "unidoc-engine.exe",
+            "onnxruntime.dll",
+            "onnxruntime_providers_shared.dll",
+            "pdfium.dll",
+        ] {
+            std::fs::write(dir.join(name), b"fake").unwrap();
+        }
+        std::fs::write(
+            dir.join("models/manifest.json"),
+            br#"{"version": 1, "models": []}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("VERSION"), b"0.2.8\n").unwrap();
+    }
+
+    #[test]
+    fn queued_convert_requests_reserve_distinct_target_paths() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let pack = temp.path().join("unidoc-pack");
+        write_fake_installed_unidoc(&pack);
+        let _env = EnvGuard::set("PDFTOALL_UNIDOC_DIR", pack.to_str().unwrap());
+        let _child = ChildProgramGuard::set(Path::new("does-not-exist-page2bit-child"));
+        let source = temp.path().join("photo.png");
+        png(&source, 64, 48, [30, 90, 200, 255]);
+        let mut app = Page2BitApp::with_paths(Vec::new());
+        app.start_convert_request(ConvertRequest {
+            format: TargetFormat::Md,
+            path: source.clone(),
+        });
+        app.start_convert_request(ConvertRequest {
+            format: TargetFormat::Md,
+            path: source.clone(),
+        });
+        assert_eq!(app.conversion_jobs.len(), 2);
+        let first = app.conversion_jobs[0].target.clone();
+        let second = app.conversion_jobs[1].target.clone();
+        assert_eq!(first, temp.path().join("photo.md"));
+        assert_eq!(second, temp.path().join("photo (2).md"));
+        assert_ne!(first, second);
+    }
+
+    fn long_running_child_script(dir: &Path) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let path = dir.join("fake-child.cmd");
+            let script = "@echo off\r\nset KIND=%~1\r\npowershell -NoProfile -Command \"$PID | Out-File -Encoding ascii '%~dp0%KIND%.pid'; Start-Sleep -Seconds 30\"\r\n";
+            std::fs::write(&path, script).unwrap();
+            path
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("fake-child.sh");
+            let script =
+                "#!/bin/sh\nkind=\"$1\"\necho $$ > \"$(dirname \"$0\")/$kind.pid\"\nsleep 30\n";
+            std::fs::write(&path, script).unwrap();
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&path, permissions).unwrap();
+            path
+        }
+    }
+
+    fn wait_for_pid_file(path: &Path, timeout: Duration) -> u32 {
+        let start = Instant::now();
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    return pid;
+                }
+            }
+            assert!(
+                start.elapsed() < timeout,
+                "fake child pid file was not written: {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(windows)]
+    fn process_alive(pid: u32) -> bool {
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output();
+        match output {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                text.lines()
+                    .any(|line| line.contains(&format!("\"{pid}\"")))
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn process_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn wait_process_dead(pid: u32, timeout: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            if !process_alive(pid) {
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn window_close_cancels_background_tasks_and_cleans_temp_dirs() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let script = long_running_child_script(temp.path());
+        let _child = ChildProgramGuard::set(&script);
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(Vec::new());
+        assert!(app.tabs.is_empty());
+
+        // Running OCR action backed by a long-running fake child.
+        let ocr_dir = tempfile::Builder::new()
+            .prefix("page2bit-ocr-")
+            .tempdir()
+            .unwrap();
+        let ocr_temp = ocr_dir.path().to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let ocr_cancel = Arc::new(AtomicBool::new(false));
+        let handle = Page2BitApp::spawn_parse_child(
+            ocr_dir.path().join("subset.pdf"),
+            ocr_dir.path().join("ocr.json"),
+            Arc::clone(&ocr_cancel),
+            tx,
+        )
+        .expect("spawn fake OCR child");
+        app.ocr_action = Some(OcrAction {
+            tab_id: 1,
+            page_ids: Vec::new(),
+            label: "long".to_string(),
+            temp_dir: ocr_dir,
+            cancel: Arc::clone(&ocr_cancel),
+            phase: OcrPhase::Running {
+                fraction: 0.0,
+                stage: "parse".to_string(),
+            },
+            updates: Some(rx),
+            thread: Some(handle),
+        });
+
+        // Running conversion job backed by the same long-running fake child.
+        let source = temp.path().join("source.pdf");
+        std::fs::write(&source, b"%PDF-1.4\n").unwrap();
+        let job_cancel = Arc::new(AtomicBool::new(false));
+        let job = ConversionJob::new_preparing(
+            1,
+            "long".to_string(),
+            TargetFormat::Md,
+            temp.path().join("out.md"),
+            Arc::clone(&job_cancel),
+        )
+        .unwrap();
+        let job_temp = job.temp_dir.path().to_path_buf();
+        let job = job.start_child_process(Page2BitApp::child_program(), source);
+        app.conversion_jobs.push(job);
+
+        let parse_pid = wait_for_pid_file(&temp.path().join("parse.pid"), Duration::from_secs(20));
+        let convert_pid =
+            wait_for_pid_file(&temp.path().join("convert.pid"), Duration::from_secs(20));
+        assert!(process_alive(parse_pid), "fake OCR child did not start");
+        assert!(
+            process_alive(convert_pid),
+            "fake conversion child did not start"
+        );
+
+        let started = Instant::now();
+        app.handle_window_close_request(&ctx, true);
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "window close cleanup took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(ocr_cancel.load(Ordering::SeqCst));
+        assert!(job_cancel.load(Ordering::SeqCst));
+        assert!(app.ocr_action.is_none());
+        assert!(app.conversion_jobs.is_empty());
+        assert!(!ocr_temp.exists(), "OCR temp dir must be removed");
+        assert!(!job_temp.exists(), "conversion temp dir must be removed");
+        assert!(
+            wait_process_dead(parse_pid, Duration::from_secs(3)),
+            "OCR child process survived window close"
+        );
+        assert!(
+            wait_process_dead(convert_pid, Duration::from_secs(3)),
+            "conversion child process survived window close"
+        );
     }
 }

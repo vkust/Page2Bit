@@ -4,6 +4,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 use page2bit_core::error::ErrorKind;
@@ -636,4 +637,30 @@ fn remove_rejects_unsafe_directories() {
         let err = remove_unidoc_pack().unwrap_err();
         assert!(err.message.contains("home"), "{}", err.message);
     }
+}
+
+#[test]
+fn cancelled_install_cleans_work_dir_and_leaves_target_absent() {
+    if !cfg!(windows) {
+        eprintln!("skipping: UniDoc pack is Windows-only");
+        return;
+    }
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let zip_path = tmp.path().join("pack.zip");
+    write_zip(&zip_path, &[], &[], None).unwrap();
+    let mut guard = EnvGuard::new();
+    let install_dir = prepare_env(&mut guard, tmp.path(), &zip_path);
+    let cancel = AtomicBool::new(true);
+    let err = install_unidoc_pack_cancellable(None, &cancel).unwrap_err();
+    assert!(
+        err.message.contains("cancelled"),
+        "unexpected error: {}",
+        err.message
+    );
+    assert!(!install_dir.exists());
+    assert!(
+        leftovers(install_dir.parent().unwrap()).is_empty(),
+        "cancelled install left work directories behind"
+    );
 }

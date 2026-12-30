@@ -277,7 +277,9 @@ impl DocumentTab {
     /// Replace the session with a freshly probed file after a save overwrote
     /// one of this tab's sources. The old source references would point into
     /// the rewritten file, so the session is rebuilt as a clean document with
-    /// a fresh undo history; zoom/fit/current page are preserved.
+    /// a fresh undo history; OCR results are carried over by page position
+    /// (the saved PDF page order equals the session order) and zoom/fit/current
+    /// page are preserved.
     pub fn replace_with_saved_source(
         &mut self,
         info: SourceInfo,
@@ -289,6 +291,8 @@ impl DocumentTab {
             .insert_source(source_id, None, None)
             .map_err(|err| err.message)?;
         session.mark_clean();
+        session.clear_history();
+        session.inherit_ocr_by_position(&self.session);
         self.session = session;
         self.selection.clear();
         self.path = Some(path.clone());

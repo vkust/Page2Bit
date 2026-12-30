@@ -27,6 +27,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\page2bit.exe"
@@ -71,6 +72,11 @@ Section "Page2Bit" SecMain
 
   ; Per-user Explorer context-menu verbs (HKCU\Software\Classes\SystemFileAssociations).
   ExecWait '"$INSTDIR\page2bit.exe" integrate install' $0
+  ${If} $0 != 0
+    MessageBox MB_ICONSTOP|MB_OK "Page2Bit context menu integration failed (page2bit.exe integrate install exited with code $0)." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"
@@ -80,6 +86,10 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Page2Bit.lnk"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Page2Bit"
   DeleteRegKey HKCU "Software\Page2Bit"
-  ; Removes page2bit.exe, pdfium.dll, uninstall.exe, settings and the UniDoc pack.
+  ; Removes page2bit.exe, pdfium.dll and uninstall.exe from the chosen install dir.
   RMDir /r "$INSTDIR"
+  ; Removes application state (settings, cache, OCR data and the UniDoc pack)
+  ; even when the user installed the app into a custom $INSTDIR. Never touches
+  ; %LOCALAPPDATA%\PdfToAll.
+  RMDir /r "$LOCALAPPDATA\Page2Bit"
 SectionEnd

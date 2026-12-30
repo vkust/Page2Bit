@@ -44,7 +44,8 @@ Chromium и HTML/JS-фронтенд в продукт не входят.
 
 ### Миграция старого UniDoc-пака
 
-При первом запуске GUI (до чтения статуса UniDoc) `page2bit_core::migrate::maybe_migrate_on_startup()`
+При первом запуске GUI (до чтения статуса UniDoc), а также перед CLI-командами, которые могут
+использовать UniDoc (`convert`, `parse`, `info`, `engines`, `serve`), `page2bit_core::migrate::maybe_migrate_on_startup()`
 копирует полный legacy-пак `%LOCALAPPDATA%\PdfToAll\unidoc` в `%LOCALAPPDATA%\Page2Bit\unidoc`:
 
 - миграция выполняется только если **не задан** ни `PAGE2BIT_UNIDOC_DIR`, ни `PDFTOALL_UNIDOC_DIR`
@@ -53,7 +54,7 @@ Chromium и HTML/JS-фронтенд в продукт не входят.
 - если целевой каталог уже существует — он никогда не перезаписывается (`Ok(false)`);
 - копирование идёт во временный `<dest>.tmp-migrate-<pid>` с атомарным `rename` в `dest`; при ошибке
   временный каталог удаляется; legacy-каталог не изменяется и не удаляется;
-- ошибки миграции логируются в stderr и не мешают запуску приложения.
+- ошибки миграции логируются в stderr (GUI/CLI) и не мешают запуску приложения.
 
 ## Координатный контракт (кратко)
 
@@ -125,11 +126,14 @@ powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 `
 - В секции установки выполняет `"$INSTDIR\page2bit.exe" integrate install` — создаёт контекстное
   меню Explorer для 9 расширений (`pdf`, `png`, `jpg`, `jpeg`, `webp`, `bmp`, `tif`, `tiff`, `gif`)
   и 5 команд (`Page2Bit.Open`, `Page2Bit.Convert.{docx,xlsx,pptx,md}`) в
-  `HKCU\Software\Classes\SystemFileAssociations\.<ext>\shell` (45 verb'ов).
+  `HKCU\Software\Classes\SystemFileAssociations\.<ext>\shell` (45 verb'ов). Код возврата `$0`
+  проверяется: при ошибке установщик показывает сообщение, выставляет `SetErrorLevel 1` и
+  прерывается (`Abort`).
 - В секции удаления: `"$INSTDIR\page2bit.exe" integrate uninstall`, удаление ярлыка и ключей
-  реестра (`Uninstall\Page2Bit`, `Software\Page2Bit`), затем `RMDir /r "$INSTDIR"` — удаляется
-  весь каталог `%LOCALAPPDATA%\Page2Bit` (приложение, настройки, кэш, OCR-данные и UniDoc-пак).
-  Старый `%LOCALAPPDATA%\PdfToAll` никогда не затрагивается.
+  реестра (`Uninstall\Page2Bit`, `Software\Page2Bit`), затем `RMDir /r "$INSTDIR"` и
+  `RMDir /r "$LOCALAPPDATA\Page2Bit"` — удаляется каталог приложения (в том числе при выбранном
+  пользователем другом `$INSTDIR`) и весь каталог состояния `%LOCALAPPDATA%\Page2Bit` (настройки,
+  кэш, OCR-данные и UniDoc-пак). Старый `%LOCALAPPDATA%\PdfToAll` никогда не затрагивается.
 - Тихая установка/удаление: `Page2Bit_<ver>_x64-setup.exe /S`, `%LOCALAPPDATA%\Page2Bit\uninstall.exe /S`.
 
 ### Контекстное меню вручную
@@ -154,9 +158,12 @@ powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 `
   (удаление, перемещение, поворот, дублирование, вставка файлов/изображений, undo/redo) и
   сохранением в новый PDF.
 - **Нет аннотаций/комментариев/форм:** подписи, штампы и аннотации не добавляются.
-- **OCR:** распознанный текст показывается в панели/оверлее и не является посимвольно
-  выделяемым текстовым слоем PDF; OCR **не встраивается** в сохраняемые PDF (результаты живут в
-  памяти вкладки и исчезают при её закрытии).
+- **OCR:** распознанный текст показывается в текстовой панели и в результатах поиска (без
+  наложения на страницу) и не является посимвольно выделяемым текстовым слоем PDF; OCR
+  **не встраивается** в сохраняемые PDF (результаты живут в памяти вкладки, переживают
+  сохранение PDF и исчезают при её закрытии).
+- **Настройки не сохраняются между запусками:** файл `settings.json` в v1 не реализован;
+  выбранная тема, кэш, DPI и язык сбрасываются к значениям по умолчанию при каждом запуске.
 - **Нет MSI:** выпускается только per-user NSIS-установщик и portable zip; MSI не собирается.
 - **Нет подписи кода:** exe/установщик не подписаны Authenticode (SmartScreen может предупреждать).
 - **Ограничения OCR/конвертации:** распознавание и конвертация требуют UniDoc-пак; без него PDF

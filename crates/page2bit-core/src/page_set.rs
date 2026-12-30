@@ -151,6 +151,28 @@ impl PageSet {
         self.ocr.get(&page_ref.id)
     }
 
+    /// Copy OCR results from `old` to this session by page position (used when
+    /// a saved PDF is reloaded into a fresh `PageSet` whose page order matches
+    /// the session order that was written). Does not create undo entries or
+    /// change the dirty flag.
+    pub fn inherit_ocr_by_position(&mut self, old: &PageSet) {
+        let mut inherited: Vec<(PageId, Arc<Page>)> = Vec::new();
+        for (index, page_ref) in self.pages.iter().enumerate() {
+            if let Some(page) = old.ocr_for_page_index(index) {
+                inherited.push((page_ref.id, Arc::clone(page)));
+            }
+        }
+        for (page_id, page) in inherited {
+            self.ocr.insert(page_id, page);
+        }
+    }
+
+    /// Drop all undo/redo snapshots (fresh document history).
+    pub fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
     /// Build a `Document` from cached OCR pages in exactly `indices` order.
     /// Returns `None` when the list is empty, any index is invalid or any
     /// selected page has no OCR result yet.

@@ -986,6 +986,13 @@ def test_numbered_list_pdf_is_recognised(numbered_pdf, tmp_path):
     assert "3. Step number three of the procedure." in pptx_text
 
 
+def test_docx_core_category_marks_flow_and_layout(header_footer_pdf, tmp_path):
+    flow = convert(header_footer_pdf, str(tmp_path), ("docx",), stem="flow", docx_mode="flow")["docx"]
+    layout = convert(header_footer_pdf, str(tmp_path), ("docx",), stem="layout", docx_mode="layout")["docx"]
+    assert Docx(flow).core_properties.category == "PdfToAll DOCX flow"
+    assert Docx(layout).core_properties.category == "PdfToAll DOCX layout"
+
+
 def test_header_footer_are_filtered(header_footer_pdf):
     doc = parse(header_footer_pdf)
     text = "\n".join(b.text for p in doc.pages for b in p.blocks)
