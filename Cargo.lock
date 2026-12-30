@@ -672,6 +672,7 @@ dependencies = [
  "image",
  "page2bit-api",
  "page2bit-core",
+ "page2bit-render",
  "serde_json",
  "tempfile",
 ]
@@ -692,6 +693,15 @@ dependencies = [
  "ureq",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "page2bit-platform"
+version = "0.1.43"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
+mod protocol;
+
 use page2bit_api::serve;
 use page2bit_core::engines::available_engines;
 use page2bit_core::error::PdftoallError;
@@ -44,7 +46,7 @@ fn usage(program: &str) -> String {
     format!("usage: {program} {{convert,info,engines,serve}} ...")
 }
 
-fn error(code: i32, message: &str) -> i32 {
+pub(crate) fn error(code: i32, message: &str) -> i32 {
     eprintln!("error: {message}");
     code
 }
@@ -141,6 +143,7 @@ struct ConvertArgs {
     docx_mode: String,
     libreoffice: bool,
     progress: bool,
+    progress_json: bool,
     json: bool,
 }
 
@@ -153,6 +156,7 @@ fn parse_convert_args(program: &str, args: &[String]) -> Result<Option<ConvertAr
         docx_mode: "layout".to_string(),
         libreoffice: false,
         progress: false,
+        progress_json: false,
         json: false,
     };
     let mut index = 0;
@@ -201,6 +205,7 @@ fn parse_convert_args(program: &str, args: &[String]) -> Result<Option<ConvertAr
             }
             "--libreoffice" => parsed.libreoffice = true,
             "--progress" => parsed.progress = true,
+            "--progress-json" => parsed.progress_json = true,
             "--json" => parsed.json = true,
             other if other.starts_with('-') && other.len() > 1 => {
                 return Err(format!("unrecognized arguments: {other}"));
@@ -329,7 +334,11 @@ fn convert_command(program: &str, args: &[String]) -> i32 {
     let mut errors: Vec<(String, String)> = Vec::new();
     for (index, src) in sources.iter().enumerate() {
         let out_dir = parsed.out_dir.clone().unwrap_or_else(|| parent_dir(src));
-        let mut progress_callback: Option<ProgressBox> = if parsed.progress {
+        let mut progress_callback: Option<ProgressBox> = if parsed.progress_json {
+            Some(Box::new(|fraction: f64, stage: &str| {
+                protocol::emit_progress_json(fraction, stage);
+            }))
+        } else if parsed.progress {
             Some(Box::new(progress_printer(src, index, sources.len())))
         } else {
             None
@@ -538,6 +547,7 @@ pub fn run(program: &str, args: Vec<String>) -> i32 {
     let rest = &args[1..];
     match first {
         "convert" => convert_command(program, rest),
+        "parse" => protocol::parse_command(program, rest),
         "info" => info_command(rest),
         "engines" => {
             if !rest.is_empty() {
