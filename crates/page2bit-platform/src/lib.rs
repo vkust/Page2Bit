@@ -3,6 +3,7 @@
 use std::env;
 use std::path::PathBuf;
 
+pub mod print;
 pub mod process;
 
 /// Per-user Page2Bit state directory.

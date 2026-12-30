@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use page2bit_core::page_set::{save_plan, PageSet, SourceKind};
-use page2bit_core::pdf_view::PageText;
+use page2bit_core::page_set::{probe_source, save_plan, PageSet, SourceKind};
+use page2bit_core::pdf_view::{ExportScale, ImageExportFormat, PageText};
 use page2bit_viewer::view::displayed_size_pt;
 use page2bit_viewer::worker::{
     rerender_allowed, same_file_path, PdfWorker, WorkerCommand, WorkerEvent, WorkerPage,
@@ -572,4 +572,88 @@ fn image_source_worker_works_without_pdfium() {
         } => assert!(!message.is_empty()),
         other => panic!("expected error for missing page, got {other:?}"),
     }
+}
+
+#[test]
+fn pdfium_worker_exports_page_images_and_reports_invalid_dpi() {
+    let _guard = PDFIUM_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !page2bit_core::pdfium::pdfium_available() {
+        eprintln!("skipping PDFium worker export test: PDFium library not available");
+        return;
+    }
+    let sample = sample_pdf();
+    let info = probe_source(&sample).expect("sample source probes");
+    let mut set = PageSet::new();
+    let source_id = set.add_source(info);
+    set.insert_source(source_id, Some(&[0]), None).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let worker = PdfWorker::spawn();
+
+    worker.send(WorkerCommand::ExportPageImages {
+        set: set.clone(),
+        indices: vec![0],
+        scale: ExportScale::Dpi(72.0),
+        format: ImageExportFormat::Png,
+        out_dir: temp.path().to_path_buf(),
+        pattern: "{name}-page-{n}".to_string(),
+        request_id: 31,
+    });
+    match wait_event(&worker, Duration::from_secs(30)) {
+        WorkerEvent::ImagesExported {
+            request_id: 31,
+            result: Ok(paths),
+        } => {
+            assert_eq!(paths.len(), 1);
+            assert!(paths[0].is_file(), "exported image missing: {:?}", paths[0]);
+            assert!(
+                paths[0]
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == "quarterly-review-page-1.png"),
+                "unexpected file name: {:?}",
+                paths[0]
+            );
+            assert!(std::fs::metadata(&paths[0]).unwrap().len() > 0);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Invalid DPI is rejected by core validation and reported as an error
+    // event; the worker thread stays alive for subsequent commands.
+    worker.send(WorkerCommand::ExportPageImages {
+        set: set.clone(),
+        indices: vec![0],
+        scale: ExportScale::Dpi(10.0),
+        format: ImageExportFormat::Png,
+        out_dir: temp.path().to_path_buf(),
+        pattern: "{name}-page-{n}".to_string(),
+        request_id: 32,
+    });
+    match wait_event(&worker, Duration::from_secs(20)) {
+        WorkerEvent::ImagesExported {
+            request_id: 32,
+            result: Err(message),
+        } => assert!(
+            message.contains("72") && message.contains("600"),
+            "unexpected error: {message}"
+        ),
+        other => panic!("expected export error, got {other:?}"),
+    }
+
+    worker.send(WorkerCommand::ProbeSource {
+        path: sample,
+        request_id: 33,
+    });
+    match wait_event(&worker, Duration::from_secs(20)) {
+        WorkerEvent::SourceProbed {
+            request_id: 33,
+            result: Ok(probed),
+            ..
+        } => assert_eq!(probed.page_count, 3),
+        other => panic!("worker did not survive export error: {other:?}"),
+    }
+    drop(worker);
+    std::thread::sleep(Duration::from_millis(50));
 }

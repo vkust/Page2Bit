@@ -17,18 +17,27 @@ use egui::{
     Key, Label, Layout, Modal, Pos2, ProgressBar, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, ThemePreference, Ui, Vec2, ViewportCommand,
 };
-use page2bit_core::page_set::{save_plan, PageId, SavePlan, SourceInfo};
-use page2bit_core::pdf_view::{search_page, PageText, RenderedPage};
+use page2bit_core::page_set::{page_plain_text, save_plan, PageId, SavePlan, SourceInfo};
+use page2bit_core::pdf_view::{
+    search_page, ExportScale, ImageExportFormat, PageText, RenderedPage,
+};
 use page2bit_core::unidoc_pack::{
     install_unidoc_pack, unidoc_status, UnidocStatus, UNIDOC_PACK_VERSION,
 };
 use page2bit_platform::process::{run_with_json_progress, ChildProgress};
 use page2bit_render::model::Document;
 use page2bit_viewer::cache::{CacheKey, TextCacheKey};
-use page2bit_viewer::jobs::{spawn_cached_conversion, ConversionJob, JobState, TargetFormat};
+use page2bit_viewer::jobs::{
+    render_document_bytes, spawn_cached_conversion, write_bytes_atomic, ConversionJob, JobState,
+    TargetFormat,
+};
 use page2bit_viewer::ocr::{
     choose_conversion_source, map_install_progress, map_ocr_pages, search_ocr_text,
     ConversionSource,
+};
+use page2bit_viewer::region::{
+    region_screen_rect, region_to_display_rect, RegionDrag, RegionSelection, RegionTool,
+    DEFAULT_REGION_DPI, MAX_EXPORT_DPI, MIN_EXPORT_DPI,
 };
 use page2bit_viewer::selection::moved_index;
 use page2bit_viewer::text_layer::{
@@ -40,8 +49,9 @@ use page2bit_viewer::thumbnails::{
     THUMBNAIL_HEIGHT_PX, THUMBNAIL_IMAGE_BOX_HEIGHT, THUMBNAIL_LABEL_HEIGHT,
 };
 use page2bit_viewer::view::{
-    clamp_zoom, current_page_at, effective_rotation, fit_zoom, glyph_rect_screen, page_layout,
-    screen_to_display, visible_page_range, FitMode, PIXELS_PER_POINT,
+    clamp_zoom, current_page_at, displayed_size_pt, effective_rotation, fit_zoom,
+    glyph_rect_screen, page_layout, screen_to_display, visible_page_range, FitMode,
+    PIXELS_PER_POINT,
 };
 use page2bit_viewer::worker::{
     rerender_allowed, same_file_path, PdfWorker, WorkerCommand, WorkerEvent, WorkerPage,
@@ -114,6 +124,22 @@ pub struct Page2BitApp {
     recognize_choice: Option<RecognizeChoice>,
     /// Running recognition action (subset PDF + child `parse`).
     ocr_action: Option<OcrAction>,
+    /// Rectangular marquee selection tool state.
+    region_tool: RegionTool,
+    /// In-flight region renders (copy/save/OCR): request id -> request kind.
+    pending_regions: HashMap<u64, RegionRequest>,
+    /// Running region OCR (region render -> temp PNG -> child `parse`).
+    region_ocr_action: Option<RegionOcrAction>,
+    /// Transient region OCR result shown in its own modal.
+    region_ocr_result: Option<RegionOcrResult>,
+    /// DPI dialog for saving the selected region as PNG/JPEG.
+    region_save_dialog: Option<RegionSaveDialog>,
+    /// «Экспортировать страницы в изображения…» dialog.
+    page_export_dialog: Option<PageExportDialog>,
+    /// In-flight page image export requests: request id -> context.
+    pending_page_exports: HashMap<u64, PendingPageExport>,
+    /// In-flight print materialization requests: request id -> temp owner.
+    pending_prints: HashMap<u64, PrintRequest>,
     notice: Option<String>,
     error_dialog: Option<String>,
     last_error: Option<String>,
@@ -156,7 +182,7 @@ enum WriteKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum PendingAfterInstall {
     Recognize {
         tab_id: u64,
@@ -167,6 +193,13 @@ enum PendingAfterInstall {
         page_ids: Vec<PageId>,
         format: TargetFormat,
         target: PathBuf,
+    },
+    RegionOcr {
+        tab_id: u64,
+        page_index: usize,
+        page_id: PageId,
+        rect_display_pt: [f64; 4],
+        dpi: f32,
     },
 }
 
@@ -216,6 +249,60 @@ enum OcrUpdate {
     Completed(Document),
     Failed(String),
     Cancelled,
+}
+
+#[derive(Debug)]
+enum RegionRequest {
+    CopyImage,
+    SaveImage {
+        format: ImageExportFormat,
+        path: PathBuf,
+    },
+    Ocr,
+}
+
+struct RegionOcrAction {
+    temp_dir: tempfile::TempDir,
+    cancel: Arc<AtomicBool>,
+    phase: OcrPhase,
+    updates: Option<Receiver<OcrUpdate>>,
+}
+
+struct RegionOcrResult {
+    document: Document,
+    text: String,
+}
+
+struct RegionSaveDialog {
+    format: ImageExportFormat,
+    dpi_text: String,
+    error: Option<String>,
+}
+
+struct PageExportDialog {
+    tab_id: u64,
+    indices: Vec<usize>,
+    scope_label: String,
+    format: ImageExportFormat,
+    use_original: bool,
+    dpi_text: String,
+    out_dir: Option<PathBuf>,
+    pattern: String,
+    error: Option<String>,
+}
+
+struct PageExportSettings {
+    scale: ExportScale,
+    out_dir: PathBuf,
+    pattern: String,
+}
+
+struct PendingPageExport {
+    out_dir: PathBuf,
+}
+
+struct PrintRequest {
+    temp_dir: tempfile::TempDir,
 }
 
 struct PendingWrite {
@@ -318,6 +405,14 @@ enum Action {
     Recognize,
     RecognizeWholeDocument,
     Convert(TargetFormat),
+    ConvertWholeDocument(TargetFormat),
+    ToggleRegionTool,
+    CopyRegionImage,
+    SaveRegionImage(ImageExportFormat),
+    RegionOcr,
+    ClearRegionSelection,
+    ExportPageImages,
+    Print,
 }
 
 #[derive(Clone)]
@@ -330,6 +425,7 @@ struct ToolbarInfo {
     has_selection: bool,
     saving: bool,
     text_panel_open: bool,
+    region_active: bool,
 }
 
 struct TabHeader {
@@ -357,9 +453,10 @@ struct CanvasEnv<'a> {
     pending_renders: &'a mut HashMap<u64, u64>,
     pending_text: &'a mut HashMap<u64, PendingText>,
     text_drag: &'a mut Option<TextDrag>,
+    region_tool: &'a mut RegionTool,
     next_request_id: &'a mut u64,
     /// False while a modal dialog is open so clicks behind it never change the
-    /// text selection.
+    /// text/region selection.
     text_interaction_enabled: bool,
 }
 
@@ -432,6 +529,14 @@ impl Page2BitApp {
             next_job_id: 0,
             recognize_choice: None,
             ocr_action: None,
+            region_tool: RegionTool::default(),
+            pending_regions: HashMap::new(),
+            region_ocr_action: None,
+            region_ocr_result: None,
+            region_save_dialog: None,
+            page_export_dialog: None,
+            pending_page_exports: HashMap::new(),
+            pending_prints: HashMap::new(),
             notice: None,
             error_dialog: None,
             last_error: None,
@@ -453,6 +558,7 @@ impl Page2BitApp {
     }
 
     fn open_path(&mut self, path: PathBuf) {
+        self.clear_region_selection();
         self.next_tab_id = self.next_tab_id.wrapping_add(1);
         let tab_id = self.next_tab_id;
         let request_id = self.alloc_request_id();
@@ -484,6 +590,7 @@ impl Page2BitApp {
         }
         self.active = index;
         self.text_drag = None;
+        self.clear_region_selection();
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.invalidate();
         }
@@ -493,6 +600,7 @@ impl Page2BitApp {
         if index >= self.tabs.len() {
             return;
         }
+        self.clear_region_selection();
         let old_active = self.active;
         let tab = self.tabs.remove(index);
         let tab_id = tab.id;
@@ -637,6 +745,7 @@ impl Page2BitApp {
             Action::ActivateTab(index) => self.activate_tab(index),
             Action::CloseTab(index) => self.request_close_tab(index),
             Action::ZoomDelta(delta) => {
+                self.clear_region_selection();
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     if tab.session.page_count() > 0 {
                         tab.view.zoom = clamp_zoom(tab.view.zoom + delta);
@@ -646,6 +755,7 @@ impl Page2BitApp {
                 }
             }
             Action::SetZoom(zoom) => {
+                self.clear_region_selection();
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     if tab.session.page_count() > 0 {
                         tab.view.zoom = clamp_zoom(zoom);
@@ -655,6 +765,7 @@ impl Page2BitApp {
                 }
             }
             Action::SetFit(mode) => {
+                self.clear_region_selection();
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     if tab.session.page_count() > 0 {
                         tab.view.fit = mode;
@@ -663,6 +774,7 @@ impl Page2BitApp {
                 }
             }
             Action::Rotate(delta) => {
+                self.clear_region_selection();
                 let mut changed_tab = None;
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     if tab.session.page_count() > 0 {
@@ -722,11 +834,35 @@ impl Page2BitApp {
             Action::Recognize => self.trigger_recognize(),
             Action::RecognizeWholeDocument => self.trigger_recognize_whole_document(),
             Action::Convert(format) => self.trigger_convert(format),
+            Action::ConvertWholeDocument(format) => self.trigger_convert_whole_document(format),
+            Action::ToggleRegionTool => self.toggle_region_tool(),
+            Action::CopyRegionImage => self.copy_region_image(),
+            Action::SaveRegionImage(format) => self.open_region_save_dialog(format),
+            Action::RegionOcr => self.start_region_ocr(),
+            Action::ClearRegionSelection => self.clear_region_selection(),
+            Action::ExportPageImages => self.trigger_export_pages(),
+            Action::Print => self.trigger_print(),
+        }
+    }
+
+    fn clear_region_selection(&mut self) {
+        self.region_tool.clear_selection();
+        self.region_save_dialog = None;
+    }
+
+    fn toggle_region_tool(&mut self) {
+        if self.region_tool.active {
+            self.region_tool.deactivate();
+            self.region_save_dialog = None;
+        } else {
+            self.region_tool.activate();
+            self.text_drag = None;
         }
     }
 
     /// Drop app-level text gesture/export state that belongs to `tab_id`.
     fn clear_text_app_state_for_tab(&mut self, tab_id: u64) {
+        self.clear_region_selection();
         if self
             .text_drag
             .as_ref()
@@ -774,6 +910,8 @@ impl Page2BitApp {
             tab.search_edit_at = None;
         }
         self.text_drag = None;
+        self.region_tool.deactivate();
+        self.region_save_dialog = None;
     }
 
     fn open_search_active(&mut self, ctx: &Context) {
@@ -1274,11 +1412,68 @@ impl Page2BitApp {
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("page2bit"))
     }
 
+    /// Spawn the child `parse <input> --engine unidoc --json-out <json>
+    /// --progress-json` process (shared by page-set and region OCR).
+    fn spawn_parse_child(
+        input: PathBuf,
+        json_out: PathBuf,
+        cancel: Arc<AtomicBool>,
+        sender: mpsc::Sender<OcrUpdate>,
+    ) -> std::io::Result<()> {
+        let program = Self::child_program();
+        thread::Builder::new()
+            .name("page2bit-ocr".to_string())
+            .spawn(move || {
+                let mut progress = |event: ChildProgress| {
+                    let _ = sender.send(OcrUpdate::Running {
+                        fraction: event.fraction,
+                        stage: event.stage,
+                    });
+                };
+                let args: Vec<OsString> = vec![
+                    OsString::from("parse"),
+                    input.as_os_str().to_os_string(),
+                    OsString::from("--engine"),
+                    OsString::from("unidoc"),
+                    OsString::from("--json-out"),
+                    json_out.as_os_str().to_os_string(),
+                    OsString::from("--progress-json"),
+                ];
+                let update = match run_with_json_progress(&program, &args, &mut progress, &cancel) {
+                    Err(message) if message == "cancelled" => OcrUpdate::Cancelled,
+                    Err(message) => OcrUpdate::Failed(message),
+                    Ok(_) => match std::fs::read(&json_out) {
+                        Err(err) => {
+                            OcrUpdate::Failed(format!("не удалось прочитать результат OCR: {err}"))
+                        }
+                        Ok(bytes) => match serde_json::from_slice::<Document>(&bytes) {
+                            Ok(document) => OcrUpdate::Completed(document),
+                            Err(err) => OcrUpdate::Failed(format!("некорректный JSON OCR: {err}")),
+                        },
+                    },
+                };
+                let _ = sender.send(update);
+            })
+            .map(|_| ())
+    }
+
     fn background_modal_open(&self) -> bool {
         self.ocr_action.is_some()
+            || self.region_ocr_action.is_some()
             || !self.conversion_jobs.is_empty()
             || self.install_modal.is_some()
             || self.recognize_choice.is_some()
+    }
+
+    /// True while any modal (operation dialog, result dialog, error or close
+    /// prompt) is visible; used to block hotkeys and canvas interactions.
+    fn any_modal_open(&self) -> bool {
+        self.error_dialog.is_some()
+            || self.close_prompt.is_some()
+            || self.background_modal_open()
+            || self.region_ocr_result.is_some()
+            || self.region_save_dialog.is_some()
+            || self.page_export_dialog.is_some()
     }
 
     fn alloc_job_id(&mut self) -> u64 {
@@ -1529,41 +1724,7 @@ impl Page2BitApp {
             stage: "Запуск…".to_string(),
         };
         let cancel = Arc::clone(&action.cancel);
-        let program = Self::child_program();
-        let spawned = thread::Builder::new()
-            .name("page2bit-ocr".to_string())
-            .spawn(move || {
-                let mut progress = |event: ChildProgress| {
-                    let _ = sender.send(OcrUpdate::Running {
-                        fraction: event.fraction,
-                        stage: event.stage,
-                    });
-                };
-                let args: Vec<OsString> = vec![
-                    OsString::from("parse"),
-                    subset.as_os_str().to_os_string(),
-                    OsString::from("--engine"),
-                    OsString::from("unidoc"),
-                    OsString::from("--json-out"),
-                    json_out.as_os_str().to_os_string(),
-                    OsString::from("--progress-json"),
-                ];
-                let update = match run_with_json_progress(&program, &args, &mut progress, &cancel) {
-                    Err(message) if message == "cancelled" => OcrUpdate::Cancelled,
-                    Err(message) => OcrUpdate::Failed(message),
-                    Ok(_) => match std::fs::read(&json_out) {
-                        Err(err) => {
-                            OcrUpdate::Failed(format!("не удалось прочитать результат OCR: {err}"))
-                        }
-                        Ok(bytes) => match serde_json::from_slice::<Document>(&bytes) {
-                            Ok(document) => OcrUpdate::Completed(document),
-                            Err(err) => OcrUpdate::Failed(format!("некорректный JSON OCR: {err}")),
-                        },
-                    },
-                };
-                let _ = sender.send(update);
-            });
-        if let Err(err) = spawned {
+        if let Err(err) = Self::spawn_parse_child(subset, json_out, cancel, sender) {
             self.ocr_action = None;
             self.show_error(format!("Не удалось запустить распознавание:\n{err}"));
         }
@@ -1624,7 +1785,581 @@ impl Page2BitApp {
         }
     }
 
+    fn active_region_selection(&self) -> Option<(RegionSelection, WorkerPage)> {
+        let selection = self.region_tool.selection.clone()?;
+        let tab = self.tabs.get(self.active)?;
+        if tab.loading_probe.is_some() {
+            return None;
+        }
+        let page_ref = tab.session.pages().get(selection.page_index).copied()?;
+        if page_ref.id != selection.page_id {
+            return None;
+        }
+        let worker_page = worker_page_for(&tab.session, &tab.view, selection.page_index)?;
+        Some((selection, worker_page))
+    }
+
+    fn send_region_render(
+        &mut self,
+        worker_page: WorkerPage,
+        rect_display_pt: [f64; 4],
+        dpi: f32,
+        request: RegionRequest,
+    ) {
+        let request_id = self.alloc_request_id();
+        self.pending_regions.insert(request_id, request);
+        self.worker.send(WorkerCommand::RenderRegion {
+            page: worker_page,
+            region_pt: rect_display_pt,
+            dpi,
+            request_id,
+        });
+    }
+
+    fn copy_region_image(&mut self) {
+        if self.background_modal_open() {
+            self.notice = Some("Дождитесь завершения текущей операции".to_string());
+            return;
+        }
+        let Some((selection, worker_page)) = self.active_region_selection() else {
+            return;
+        };
+        self.send_region_render(
+            worker_page,
+            selection.rect_display_pt,
+            DEFAULT_REGION_DPI,
+            RegionRequest::CopyImage,
+        );
+        self.notice = Some("Копирование области в буфер обмена…".to_string());
+    }
+
+    fn open_region_save_dialog(&mut self, format: ImageExportFormat) {
+        if self.background_modal_open() {
+            self.notice = Some("Дождитесь завершения текущей операции".to_string());
+            return;
+        }
+        if self.active_region_selection().is_none() {
+            return;
+        }
+        self.region_save_dialog = Some(RegionSaveDialog {
+            format,
+            dpi_text: format!("{}", DEFAULT_REGION_DPI as u32),
+            error: None,
+        });
+    }
+
+    fn confirm_region_save_dialog(&mut self) {
+        let Some(dialog) = self.region_save_dialog.as_ref() else {
+            return;
+        };
+        let format = dialog.format;
+        let dpi = match parse_dpi_input(&dialog.dpi_text) {
+            Ok(dpi) => dpi,
+            Err(message) => {
+                if let Some(dialog) = self.region_save_dialog.as_mut() {
+                    dialog.error = Some(message);
+                }
+                return;
+            }
+        };
+        if self.active_region_selection().is_none() {
+            self.region_save_dialog = None;
+            return;
+        }
+        let default_name = self
+            .tabs
+            .get(self.active)
+            .map(|tab| default_region_name(tab, format))
+            .unwrap_or_else(|| format!("region.{}", image_extension(format)));
+        let Some(path) = ask_image_save_path(format, &default_name) else {
+            self.region_save_dialog = None;
+            return;
+        };
+        self.start_region_save(format, dpi, path);
+    }
+
+    /// Render and save the current region selection at `dpi` to `path`.
+    fn start_region_save(&mut self, format: ImageExportFormat, dpi: f32, path: PathBuf) -> bool {
+        let dpi = match validate_dpi_value(dpi) {
+            Ok(dpi) => dpi,
+            Err(message) => {
+                self.show_error(format!("Не удалось сохранить область:\n{message}"));
+                return false;
+            }
+        };
+        let Some((mut selection, worker_page)) = self.active_region_selection() else {
+            return false;
+        };
+        selection.dpi = dpi;
+        let rect = selection.rect_display_pt;
+        self.region_tool.selection = Some(selection);
+        self.region_save_dialog = None;
+        self.send_region_render(
+            worker_page,
+            rect,
+            dpi,
+            RegionRequest::SaveImage { format, path },
+        );
+        self.notice = Some("Сохранение изображения области…".to_string());
+        true
+    }
+
+    fn start_region_ocr(&mut self) {
+        if self.background_modal_open() {
+            self.notice = Some("Дождитесь завершения текущей операции".to_string());
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.loading_probe.is_some() {
+            return;
+        }
+        let tab_id = tab.id;
+        let Some(selection) = self.region_tool.selection.clone() else {
+            return;
+        };
+        let Some(page_ref) = tab.session.pages().get(selection.page_index).copied() else {
+            return;
+        };
+        if page_ref.id != selection.page_id {
+            return;
+        }
+        let status = unidoc_status();
+        self.unidoc_status = status.clone();
+        if !status.installed {
+            self.open_install_prompt(Some(PendingAfterInstall::RegionOcr {
+                tab_id,
+                page_index: selection.page_index,
+                page_id: selection.page_id,
+                rect_display_pt: selection.rect_display_pt,
+                dpi: DEFAULT_REGION_DPI,
+            }));
+            return;
+        }
+        self.begin_region_ocr(
+            tab_id,
+            selection.page_index,
+            selection.page_id,
+            selection.rect_display_pt,
+            DEFAULT_REGION_DPI,
+        );
+    }
+
+    fn begin_region_ocr(
+        &mut self,
+        tab_id: u64,
+        page_index: usize,
+        page_id: PageId,
+        rect_display_pt: [f64; 4],
+        dpi: f32,
+    ) {
+        if self.region_ocr_action.is_some() {
+            self.notice = Some("Распознавание уже выполняется".to_string());
+            return;
+        }
+        let dpi = match validate_dpi_value(dpi) {
+            Ok(dpi) => dpi,
+            Err(message) => {
+                self.show_error(format!("Не удалось распознать область:\n{message}"));
+                return;
+            }
+        };
+        let Some(index) = self.find_tab_index(tab_id) else {
+            return;
+        };
+        let worker_page = {
+            let tab = &self.tabs[index];
+            let Some(page_ref) = tab.session.pages().get(page_index).copied() else {
+                self.show_error(
+                    "Не удалось распознать область: страница больше не существует".to_string(),
+                );
+                return;
+            };
+            if page_ref.id != page_id {
+                self.show_error(
+                    "Не удалось распознать область: страница была изменена".to_string(),
+                );
+                return;
+            }
+            match worker_page_for(&tab.session, &tab.view, page_index) {
+                Some(page) => page,
+                None => {
+                    self.show_error("Не удалось подготовить область к распознаванию".to_string());
+                    return;
+                }
+            }
+        };
+        let temp_dir = match tempfile::Builder::new()
+            .prefix("page2bit-region-ocr-")
+            .tempdir()
+        {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.show_error(format!("Не удалось создать временный каталог:\n{err}"));
+                return;
+            }
+        };
+        self.region_ocr_action = Some(RegionOcrAction {
+            temp_dir,
+            cancel: Arc::new(AtomicBool::new(false)),
+            phase: OcrPhase::Preparing,
+            updates: None,
+        });
+        self.send_region_render(worker_page, rect_display_pt, dpi, RegionRequest::Ocr);
+        self.notice = Some("Подготовка распознавания области…".to_string());
+    }
+
+    fn on_region_rendered(&mut self, request_id: u64, result: Result<RenderedPage, String>) {
+        let Some(request) = self.pending_regions.remove(&request_id) else {
+            return;
+        };
+        match request {
+            RegionRequest::CopyImage => match result {
+                Ok(rendered) => match copy_rendered_to_clipboard(&rendered) {
+                    Ok(()) => {
+                        self.notice = Some(format!(
+                            "Изображение скопировано в буфер обмена ({}×{} px)",
+                            rendered.width, rendered.height
+                        ))
+                    }
+                    Err(message) => self.show_error(format!(
+                        "Не удалось скопировать изображение в буфер обмена:\n{message}"
+                    )),
+                },
+                Err(message) => self.show_error(format!(
+                    "Не удалось отрисовать выделенную область:\n{message}"
+                )),
+            },
+            RegionRequest::SaveImage { format, path } => match result {
+                Ok(rendered) => {
+                    match encode_rendered_image(&rendered, format)
+                        .and_then(|bytes| write_bytes_atomic(&path, &bytes))
+                    {
+                        Ok(()) => {
+                            self.notice = Some(format!("Изображение сохранено: {}", path.display()))
+                        }
+                        Err(message) => self.show_error(format!(
+                            "Не удалось сохранить изображение {}:\n{message}",
+                            path.display()
+                        )),
+                    }
+                }
+                Err(message) => self.show_error(format!(
+                    "Не удалось отрисовать выделенную область:\n{message}"
+                )),
+            },
+            RegionRequest::Ocr => self.on_region_render_for_ocr(result),
+        }
+    }
+
+    fn on_region_render_for_ocr(&mut self, result: Result<RenderedPage, String>) {
+        let cancelled = self
+            .region_ocr_action
+            .as_ref()
+            .is_some_and(|action| action.cancel.load(Ordering::SeqCst));
+        if cancelled {
+            self.region_ocr_action = None;
+            self.notice = Some("Распознавание отменено".to_string());
+            return;
+        }
+        let rendered = match result {
+            Ok(rendered) => rendered,
+            Err(message) => {
+                self.region_ocr_action = None;
+                self.show_error(format!(
+                    "Не удалось подготовить изображение области для распознавания:\n{message}"
+                ));
+                return;
+            }
+        };
+        let png = match encode_rendered_png(&rendered) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                self.region_ocr_action = None;
+                self.show_error(format!(
+                    "Не удалось подготовить изображение области для распознавания:\n{message}"
+                ));
+                return;
+            }
+        };
+        let prepared = {
+            let Some(action) = self.region_ocr_action.as_mut() else {
+                return;
+            };
+            let input = action.temp_dir.path().join("region.png");
+            let json_out = action.temp_dir.path().join("region-ocr.json");
+            match std::fs::write(&input, &png) {
+                Ok(()) => {
+                    let (sender, receiver) = mpsc::channel();
+                    action.updates = Some(receiver);
+                    action.phase = OcrPhase::Running {
+                        fraction: 0.0,
+                        stage: "Запуск…".to_string(),
+                    };
+                    Ok((input, json_out, Arc::clone(&action.cancel), sender))
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match prepared {
+            Ok((input, json_out, cancel, sender)) => {
+                if let Err(err) = Self::spawn_parse_child(input, json_out, cancel, sender) {
+                    self.region_ocr_action = None;
+                    self.show_error(format!(
+                        "Не удалось запустить распознавание области:\n{err}"
+                    ));
+                }
+            }
+            Err(message) => {
+                self.region_ocr_action = None;
+                self.show_error(format!(
+                    "Не удалось сохранить изображение области для распознавания:\n{message}"
+                ));
+            }
+        }
+    }
+
+    fn poll_region_ocr_action(&mut self) {
+        let mut terminal: Option<OcrUpdate> = None;
+        if let Some(action) = self.region_ocr_action.as_mut() {
+            if let Some(receiver) = &action.updates {
+                while let Ok(update) = receiver.try_recv() {
+                    match update {
+                        OcrUpdate::Running { fraction, stage } => {
+                            action.phase = OcrPhase::Running {
+                                fraction: if fraction.is_finite() {
+                                    fraction.clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                },
+                                stage,
+                            };
+                        }
+                        other => {
+                            terminal = Some(other);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(update) = terminal else {
+            return;
+        };
+        let Some(action) = self.region_ocr_action.take() else {
+            return;
+        };
+        drop(action);
+        match update {
+            OcrUpdate::Completed(document) => {
+                let text = region_document_text(&document);
+                self.region_ocr_result = Some(RegionOcrResult { document, text });
+            }
+            OcrUpdate::Failed(message) => {
+                self.show_error(format!("Не удалось распознать область:\n{message}"))
+            }
+            OcrUpdate::Cancelled => self.notice = Some("Распознавание отменено".to_string()),
+            OcrUpdate::Running { .. } => {}
+        }
+    }
+
+    fn save_region_ocr_result(&mut self, format: TargetFormat, target: &Path) {
+        let bytes = match self
+            .region_ocr_result
+            .as_ref()
+            .map(|result| render_document_bytes(&result.document, format))
+        {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(message)) => {
+                self.show_error(format!(
+                    "Не удалось сохранить результат OCR ({}) в {}:\n{message}",
+                    format.label(),
+                    target.display()
+                ));
+                return;
+            }
+            None => return,
+        };
+        match write_bytes_atomic(target, &bytes) {
+            Ok(()) => {
+                self.notice = Some(format!("Результат OCR сохранён: {}", target.display()));
+            }
+            Err(message) => self.show_error(format!(
+                "Не удалось сохранить {}:\n{message}",
+                target.display()
+            )),
+        }
+    }
+
+    fn trigger_export_pages(&mut self) {
+        if self.background_modal_open() {
+            self.notice = Some("Дождитесь завершения текущей операции".to_string());
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.loading_probe.is_some() || tab.session.page_count() == 0 {
+            return;
+        }
+        let (indices, scope_label) = page_export_scope(tab);
+        self.page_export_dialog = Some(PageExportDialog {
+            tab_id: tab.id,
+            indices,
+            scope_label,
+            format: ImageExportFormat::Png,
+            use_original: false,
+            dpi_text: format!("{}", DEFAULT_REGION_DPI as u32),
+            out_dir: None,
+            pattern: "{name}-page-{n}".to_string(),
+            error: None,
+        });
+    }
+
+    fn confirm_page_export_dialog(&mut self) {
+        let Some(dialog) = self.page_export_dialog.take() else {
+            return;
+        };
+        let settings = match validate_page_export_dialog(&dialog) {
+            Ok(settings) => settings,
+            Err(message) => {
+                let mut dialog = dialog;
+                dialog.error = Some(message);
+                self.page_export_dialog = Some(dialog);
+                return;
+            }
+        };
+        let Some(index) = self.find_tab_index(dialog.tab_id) else {
+            self.show_error("Не удалось экспортировать: вкладка закрыта".to_string());
+            return;
+        };
+        let count = self.tabs[index].session.page_count();
+        if self.tabs[index].loading_probe.is_some() || count == 0 {
+            return;
+        }
+        let mut indices: Vec<usize> = dialog
+            .indices
+            .into_iter()
+            .filter(|&index| index < count)
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.is_empty() {
+            self.show_error("Не удалось экспортировать: нет страниц".to_string());
+            return;
+        }
+        let set = self.tabs[index].session.clone();
+        let request_id = self.alloc_request_id();
+        let out_dir = settings.out_dir;
+        self.pending_page_exports.insert(
+            request_id,
+            PendingPageExport {
+                out_dir: out_dir.clone(),
+            },
+        );
+        self.worker.send(WorkerCommand::ExportPageImages {
+            set,
+            indices: indices.clone(),
+            scale: settings.scale,
+            format: dialog.format,
+            out_dir,
+            pattern: settings.pattern,
+            request_id,
+        });
+        self.notice = Some(format!("Экспорт страниц в изображения: {}…", indices.len()));
+    }
+
+    fn on_images_exported(&mut self, request_id: u64, result: Result<Vec<PathBuf>, String>) {
+        let Some(pending) = self.pending_page_exports.remove(&request_id) else {
+            return;
+        };
+        match result {
+            Ok(paths) => {
+                self.notice = Some(format!(
+                    "Экспортировано страниц: {} → {}",
+                    paths.len(),
+                    pending.out_dir.display()
+                ));
+            }
+            Err(message) => self.show_error(format!(
+                "Не удалось экспортировать страницы в изображения:\n{message}"
+            )),
+        }
+    }
+
+    fn trigger_print(&mut self) {
+        if self.background_modal_open() {
+            self.notice = Some("Дождитесь завершения текущей операции".to_string());
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.loading_probe.is_some() || tab.session.page_count() == 0 {
+            return;
+        }
+        let plan = match save_plan(&tab.session, None) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.show_error(format!(
+                    "Не удалось подготовить PDF для печати:\n{}",
+                    err.message
+                ));
+                return;
+            }
+        };
+        let temp_dir = match tempfile::Builder::new().prefix("page2bit-print-").tempdir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.show_error(format!(
+                    "Не удалось создать временный каталог для печати:\n{err}"
+                ));
+                return;
+            }
+        };
+        let out = temp_dir.path().join("print.pdf");
+        let request_id = self.alloc_request_id();
+        self.pending_prints
+            .insert(request_id, PrintRequest { temp_dir });
+        self.worker.send(WorkerCommand::WritePdf {
+            plan,
+            out,
+            request_id,
+        });
+        self.notice = Some("Подготовка печати…".to_string());
+    }
+
+    fn handle_print_written(
+        &mut self,
+        out: &Path,
+        result: Result<(), String>,
+        temp_dir: tempfile::TempDir,
+    ) {
+        match result {
+            Ok(()) => match page2bit_platform::print::print_pdf(out) {
+                Ok(()) => self.notice = Some("Документ отправлен на печать".to_string()),
+                Err(message) => {
+                    self.show_error(format!("Не удалось напечатать документ:\n{message}"))
+                }
+            },
+            Err(message) => {
+                self.show_error(format!("Не удалось подготовить PDF для печати:\n{message}"))
+            }
+        }
+        // The temporary PDF must stay alive until the print call returned.
+        drop(temp_dir);
+    }
+
     fn trigger_convert(&mut self, format: TargetFormat) {
+        self.trigger_convert_scope(format, false);
+    }
+
+    fn trigger_convert_whole_document(&mut self, format: TargetFormat) {
+        self.trigger_convert_scope(format, true);
+    }
+
+    fn trigger_convert_scope(&mut self, format: TargetFormat, whole_document: bool) {
         if self.background_modal_open() {
             self.notice = Some("Дождитесь завершения текущей операции".to_string());
             return;
@@ -1636,14 +2371,36 @@ impl Page2BitApp {
             return;
         }
         let count = tab.session.page_count();
-        let indices = tab.selection.selected_or_all(count);
+        let indices = if whole_document {
+            (0..count).collect()
+        } else {
+            tab.selection.selected_or_all(count)
+        };
         let base = text_export_base_name(tab);
         let default_name = format!("{base}.{}", format.extension());
         let Some(path) = ask_convert_save_path(format, &default_name) else {
             return;
         };
+        if whole_document {
+            self.start_whole_document_conversion(format, path);
+        } else {
+            let tab_id = tab.id;
+            self.start_conversion_indices(tab_id, indices, format, path, false);
+        }
+    }
+
+    /// Start converting every page of the active tab (all `0..page_count`
+    /// indices), independent of the current page selection.
+    fn start_whole_document_conversion(&mut self, format: TargetFormat, target: PathBuf) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.loading_probe.is_some() || tab.session.page_count() == 0 {
+            return;
+        }
         let tab_id = tab.id;
-        self.start_conversion_indices(tab_id, indices, format, path, false);
+        let count = tab.session.page_count();
+        self.start_conversion_indices(tab_id, (0..count).collect(), format, target, false);
     }
 
     fn start_conversion_indices(
@@ -1673,11 +2430,7 @@ impl Page2BitApp {
                 return;
             };
             let id = self.alloc_job_id();
-            let label = if indices.len() == 1 {
-                format!("Страница {}", indices[0] + 1)
-            } else {
-                format!("Страниц: {}", indices.len())
-            };
+            let label = conversion_job_label(&indices, self.tabs[index].session.page_count());
             let job = spawn_cached_conversion(id, label, format, target, document);
             self.conversion_jobs.push(job);
             self.notice = Some(format!("Конвертация в {}…", format.label()));
@@ -1743,13 +2496,7 @@ impl Page2BitApp {
             }
         };
         let id = self.alloc_job_id();
-        let label = if indices.len() == 1 {
-            format!("Страница {}", indices[0] + 1)
-        } else if indices.len() == total_pages {
-            "Весь документ".to_string()
-        } else {
-            format!("Страниц: {}", indices.len())
-        };
+        let label = conversion_job_label(&indices, total_pages);
         let cancel = Arc::new(AtomicBool::new(false));
         let job = match ConversionJob::new_preparing(id, label, format, target, cancel) {
             Ok(job) => job,
@@ -1868,12 +2615,20 @@ impl Page2BitApp {
                 format,
                 target,
             } => self.begin_child_conversion(tab_id, page_ids, format, target),
+            PendingAfterInstall::RegionOcr {
+                tab_id,
+                page_index,
+                page_id,
+                rect_display_pt,
+                dpi,
+            } => self.begin_region_ocr(tab_id, page_index, page_id, rect_display_pt, dpi),
         }
     }
 
     fn poll_background(&mut self) {
         self.poll_jobs();
         self.poll_ocr_action();
+        self.poll_region_ocr_action();
         self.poll_install_modal();
     }
 
@@ -2837,13 +3592,24 @@ impl Page2BitApp {
                     request_id,
                     out,
                     result,
-                } => self.on_pdf_written(ctx, request_id, out, result),
+                } => {
+                    if let Some(request) = self.pending_prints.remove(&request_id) {
+                        self.handle_print_written(&out, result, request.temp_dir);
+                    } else {
+                        self.on_pdf_written(ctx, request_id, out, result);
+                    }
+                }
                 WorkerEvent::TextExtracted {
                     request_id,
                     page,
                     result,
                 } => self.on_text_extracted(request_id, page, result),
-                WorkerEvent::RegionRendered { .. } => {}
+                WorkerEvent::RegionRendered {
+                    request_id, result, ..
+                } => self.on_region_rendered(request_id, result),
+                WorkerEvent::ImagesExported { request_id, result } => {
+                    self.on_images_exported(request_id, result)
+                }
             }
         }
     }
@@ -3062,11 +3828,7 @@ impl Page2BitApp {
     }
 
     fn handle_hotkeys(&mut self, ctx: &Context) {
-        if self.error_dialog.is_some()
-            || self.close_prompt.is_some()
-            || self.background_modal_open()
-            || ctx.egui_wants_keyboard_input()
-        {
+        if self.any_modal_open() || ctx.egui_wants_keyboard_input() {
             return;
         }
         let keys = ctx.input(|i| {
@@ -3187,6 +3949,7 @@ impl Page2BitApp {
             has_selection: selected_count > 0,
             saving: self.saving_in_flight(tab.id),
             text_panel_open: tab.text_panel_open,
+            region_active: self.region_tool.active,
         })
     }
 
@@ -3212,7 +3975,11 @@ impl Page2BitApp {
             || !self.pending_inserts.is_empty()
             || !self.insert_batches.is_empty()
             || !self.pending_text.is_empty()
+            || !self.pending_regions.is_empty()
+            || !self.pending_page_exports.is_empty()
+            || !self.pending_prints.is_empty()
             || self.ocr_action.is_some()
+            || self.region_ocr_action.is_some()
             || self.conversion_jobs.iter().any(|job| job.is_active())
             || self
                 .install_modal
@@ -3604,6 +4371,310 @@ impl Page2BitApp {
             }
         }
     }
+
+    fn show_region_ocr_modal(&mut self, ctx: &Context) {
+        if self.install_modal.is_some() {
+            return;
+        }
+        let Some(action) = self.region_ocr_action.as_ref() else {
+            return;
+        };
+        let progress = match &action.phase {
+            OcrPhase::Preparing => None,
+            OcrPhase::Running { fraction, stage } => Some((
+                if fraction.is_finite() {
+                    fraction.clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                },
+                stage.clone(),
+            )),
+        };
+        let cancelling = action.cancel.load(Ordering::SeqCst);
+        let mut cancel = false;
+        let _modal = Modal::new(Id::unique("page2bit-region-ocr-modal")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading("Распознавание области (UniDoc)");
+            ui.label("Выделенная область");
+            ui.add_space(6.0);
+            match &progress {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Подготовка изображения…");
+                    });
+                }
+                Some((fraction, stage)) => {
+                    ui.add(ProgressBar::new(*fraction).show_percentage());
+                    ui.label(stage.as_str());
+                }
+            }
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !cancelling,
+                        Button::new(if cancelling {
+                            "Отмена…"
+                        } else {
+                            "Отмена"
+                        }),
+                    )
+                    .clicked()
+                {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            if let Some(action) = self.region_ocr_action.as_ref() {
+                action.cancel.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn show_region_ocr_result_modal(&mut self, ctx: &Context) {
+        if self.region_ocr_result.is_none() || self.install_modal.is_some() {
+            return;
+        }
+        let text = self
+            .region_ocr_result
+            .as_ref()
+            .map(|result| result.text.clone())
+            .unwrap_or_default();
+        let has_text = !text.trim().is_empty();
+        let mut close = false;
+        let mut copy = false;
+        let mut save_format: Option<TargetFormat> = None;
+        let modal = Modal::new(Id::unique("page2bit-region-ocr-result")).show(ctx, |ui| {
+            ui.set_max_width(620.0);
+            ui.heading("Результат OCR области");
+            ui.add_space(6.0);
+            if has_text {
+                let mut shown = text.clone();
+                ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut shown)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(12),
+                    );
+                });
+            } else {
+                ui.label("Текст не распознан.");
+            }
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Закрыть").clicked() {
+                    close = true;
+                }
+                if ui
+                    .add_enabled(has_text, Button::new("Сохранить DOCX…"))
+                    .clicked()
+                {
+                    save_format = Some(TargetFormat::Docx);
+                }
+                if ui
+                    .add_enabled(has_text, Button::new("Сохранить MD…"))
+                    .clicked()
+                {
+                    save_format = Some(TargetFormat::Md);
+                }
+                if ui
+                    .add_enabled(has_text, Button::new("Копировать"))
+                    .clicked()
+                {
+                    copy = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            close = true;
+        }
+        if copy {
+            self.copy_text_to_clipboard(text);
+        }
+        if let Some(format) = save_format {
+            let base = self
+                .tabs
+                .get(self.active)
+                .map(text_export_base_name)
+                .unwrap_or_else(|| "region".to_string());
+            let default_name = format!("{base}-region.{}", format.extension());
+            if let Some(path) = ask_convert_save_path(format, &default_name) {
+                self.save_region_ocr_result(format, &path);
+            }
+        }
+        if close {
+            self.region_ocr_result = None;
+        }
+    }
+
+    fn show_region_save_dialog(&mut self, ctx: &Context) {
+        if self.install_modal.is_some() || self.region_save_dialog.is_none() {
+            return;
+        }
+        let Some(mut dialog) = self.region_save_dialog.take() else {
+            return;
+        };
+        let format = dialog.format;
+        let mut cancel = false;
+        let mut confirm = false;
+        let modal = Modal::new(Id::unique("page2bit-region-save-modal")).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.heading("Сохранить область");
+            ui.label(format!("Формат: {}", image_format_label(format)));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("DPI (72–600):");
+                if ui
+                    .add(TextEdit::singleline(&mut dialog.dpi_text).desired_width(80.0))
+                    .changed()
+                {
+                    dialog.error = None;
+                }
+            });
+            let validation = parse_dpi_input(&dialog.dpi_text);
+            if let Some(error) = dialog
+                .error
+                .as_deref()
+                .or(validation.as_ref().err().map(String::as_str))
+            {
+                ui.colored_label(Color32::from_rgb(215, 75, 75), error);
+            } else {
+                ui.label("По умолчанию 144 DPI.");
+            }
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Отмена").clicked() {
+                    cancel = true;
+                }
+                if ui
+                    .add_enabled(validation.is_ok(), Button::new("Сохранить…"))
+                    .clicked()
+                {
+                    confirm = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if confirm {
+            self.region_save_dialog = Some(dialog);
+            self.confirm_region_save_dialog();
+        } else if !cancel {
+            self.region_save_dialog = Some(dialog);
+        }
+    }
+
+    fn show_page_export_dialog(&mut self, ctx: &Context) {
+        if self.install_modal.is_some() || self.page_export_dialog.is_none() {
+            return;
+        }
+        let Some(mut dialog) = self.page_export_dialog.take() else {
+            return;
+        };
+        let mut cancel = false;
+        let mut confirm = false;
+        let modal = Modal::new(Id::unique("page2bit-page-export-modal")).show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            ui.heading("Экспортировать страницы в изображения");
+            ui.label(dialog.scope_label.as_str());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Формат:");
+                if ui
+                    .radio_value(&mut dialog.format, ImageExportFormat::Png, "PNG")
+                    .changed()
+                {
+                    dialog.error = None;
+                }
+                if ui
+                    .radio_value(&mut dialog.format, ImageExportFormat::Jpeg, "JPEG")
+                    .changed()
+                {
+                    dialog.error = None;
+                }
+            });
+            if ui
+                .checkbox(
+                    &mut dialog.use_original,
+                    "Как оригинал (без масштабирования)",
+                )
+                .changed()
+            {
+                dialog.error = None;
+            }
+            ui.add_enabled_ui(!dialog.use_original, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("DPI (72–600):");
+                    if ui
+                        .add(TextEdit::singleline(&mut dialog.dpi_text).desired_width(80.0))
+                        .changed()
+                    {
+                        dialog.error = None;
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Папка:");
+                let label = dialog
+                    .out_dir
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "не выбрана".to_string());
+                ui.label(label);
+                if ui.button("Выбрать папку…").clicked() {
+                    if let Some(directory) = rfd::FileDialog::new()
+                        .set_title("Выбрать папку для экспорта")
+                        .pick_folder()
+                    {
+                        dialog.out_dir = Some(directory);
+                        dialog.error = None;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Шаблон имени:");
+                if ui
+                    .add(TextEdit::singleline(&mut dialog.pattern).desired_width(240.0))
+                    .changed()
+                {
+                    dialog.error = None;
+                }
+            });
+            ui.label("{name} — имя файла-источника, {n} — номер страницы");
+            let validation = validate_page_export_dialog(&dialog);
+            if let Some(error) = dialog
+                .error
+                .as_deref()
+                .or(validation.as_ref().err().map(String::as_str))
+            {
+                ui.colored_label(Color32::from_rgb(215, 75, 75), error);
+            }
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Отмена").clicked() {
+                    cancel = true;
+                }
+                if ui
+                    .add_enabled(validation.is_ok(), Button::new("Экспортировать"))
+                    .clicked()
+                {
+                    confirm = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if confirm {
+            self.page_export_dialog = Some(dialog);
+            self.confirm_page_export_dialog();
+        } else if !cancel {
+            self.page_export_dialog = Some(dialog);
+        }
+    }
 }
 
 impl eframe::App for Page2BitApp {
@@ -3641,6 +4712,42 @@ impl Page2BitApp {
         if !headers.is_empty() {
             egui::Panel::top("page2bit-tabs").show(ui, |ui| {
                 render_tab_strip(ui, &headers, &mut actions);
+            });
+        }
+
+        let region_selection = self.tabs.get(self.active).and_then(|tab| {
+            let selection = self.region_tool.selection.clone()?;
+            let page = tab.session.pages().get(selection.page_index)?;
+            (page.id == selection.page_id).then_some(selection)
+        });
+        if let Some(selection) = region_selection {
+            egui::Panel::top("page2bit-region-actions").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Область: стр. {}", selection.page_index + 1));
+                    if ui
+                        .button("Копировать изображение")
+                        .on_hover_text("Скопировать выделенную область в буфер обмена (144 DPI)")
+                        .clicked()
+                    {
+                        actions.push(Action::CopyRegionImage);
+                    }
+                    if ui.button("Сохранить PNG…").clicked() {
+                        actions.push(Action::SaveRegionImage(ImageExportFormat::Png));
+                    }
+                    if ui.button("Сохранить JPEG…").clicked() {
+                        actions.push(Action::SaveRegionImage(ImageExportFormat::Jpeg));
+                    }
+                    if ui
+                        .button("Распознать (OCR)…")
+                        .on_hover_text("Распознать текст выделенной области (UniDoc)")
+                        .clicked()
+                    {
+                        actions.push(Action::RegionOcr);
+                    }
+                    if ui.button("Снять выделение").clicked() {
+                        actions.push(Action::ClearRegionSelection);
+                    }
+                });
             });
         }
 
@@ -3757,15 +4864,15 @@ impl Page2BitApp {
         }
 
         let active = self.active;
-        let background_modal = self.background_modal_open();
+        let any_modal = self.any_modal_open();
         let tabs = &mut self.tabs;
         let worker = &self.worker;
         let pending_renders = &mut self.pending_renders;
         let pending_text = &mut self.pending_text;
         let text_drag = &mut self.text_drag;
+        let region_tool = &mut self.region_tool;
         let next_request_id = &mut self.next_request_id;
-        let text_interaction_enabled =
-            self.error_dialog.is_none() && self.close_prompt.is_none() && !background_modal;
+        let text_interaction_enabled = !any_modal;
         let last_error = self.last_error.clone();
         let notice = self.notice.clone();
 
@@ -3803,6 +4910,7 @@ impl Page2BitApp {
                                 pending_renders: &mut *pending_renders,
                                 pending_text: &mut *pending_text,
                                 text_drag: &mut *text_drag,
+                                region_tool: &mut *region_tool,
                                 next_request_id: &mut *next_request_id,
                                 text_interaction_enabled,
                             };
@@ -3842,6 +4950,10 @@ impl Page2BitApp {
         self.show_ocr_modal(&ctx);
         self.show_conversion_modal(&ctx);
         self.show_install_modal(&ctx);
+        self.show_region_ocr_modal(&ctx);
+        self.show_region_ocr_result_modal(&ctx);
+        self.show_region_save_dialog(&ctx);
+        self.show_page_export_dialog(&ctx);
 
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -3971,6 +5083,14 @@ fn render_toolbar(ui: &mut Ui, info: Option<&ToolbarInfo>, actions: &mut Vec<Act
             .clicked()
         {
             actions.push(Action::Rotate(90));
+        }
+        let region_active = info.map(|i| i.region_active).unwrap_or(false);
+        if ui
+            .add_enabled(has_doc, Button::new("Рамка").selected(region_active))
+            .on_hover_text("Выделить прямоугольную область на странице (Esc — отмена)")
+            .clicked()
+        {
+            actions.push(Action::ToggleRegionTool);
         }
         ui.separator();
 
@@ -4106,8 +5226,29 @@ fn render_toolbar(ui: &mut Ui, info: Option<&ToolbarInfo>, actions: &mut Vec<Act
             actions.push(Action::Recognize);
         }
         ui.menu_button("▾", |ui| {
-            if ui.button("Распознать весь документ").clicked() {
+            if ui
+                .add_enabled(has_doc, Button::new("Распознать весь документ"))
+                .clicked()
+            {
                 actions.push(Action::RecognizeWholeDocument);
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    has_doc,
+                    Button::new("Экспортировать страницы в изображения…"),
+                )
+                .clicked()
+            {
+                actions.push(Action::ExportPageImages);
+                ui.close();
+            }
+            if ui
+                .add_enabled(has_doc, Button::new("Печать…"))
+                .on_hover_text("Подготовить PDF и открыть системную печать")
+                .clicked()
+            {
+                actions.push(Action::Print);
                 ui.close();
             }
         });
@@ -4120,6 +5261,17 @@ fn render_toolbar(ui: &mut Ui, info: Option<&ToolbarInfo>, actions: &mut Vec<Act
                     }
                 }
             });
+            ui.menu_button(
+                "Конвертировать весь документ…",
+                |ui| {
+                    for format in TargetFormat::ALL {
+                        if ui.button(format!("В {}", format.label())).clicked() {
+                            actions.push(Action::ConvertWholeDocument(format));
+                            ui.close();
+                        }
+                    }
+                },
+            );
         });
         ui.separator();
 
@@ -4667,39 +5819,38 @@ fn show_tab_canvas(ui: &mut Ui, tab: &mut DocumentTab, available: Vec2, env: &mu
             }
         }
 
+        let pointer_opt = ui.input(|i| i.pointer.latest_pos());
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let primary_released = ui.input(|i| i.pointer.primary_released());
+        let page_at = |position: Pos2| -> Option<usize> {
+            (0..page_count).find(|&index| {
+                if layout.origins.len() <= index || layout.sizes_px.len() <= index {
+                    return false;
+                }
+                let rect = Rect::from_min_size(
+                    origin + egui::vec2(layout.origins[index].x, layout.origins[index].y),
+                    egui::vec2(layout.sizes_px[index][0], layout.sizes_px[index][1]),
+                );
+                rect.contains(position)
+            })
+        };
+        let page_screen_origin = |index: usize| -> Pos2 {
+            origin + egui::vec2(layout.origins[index].x, layout.origins[index].y)
+        };
+        let layer_key_for = |index: usize| -> Option<TextCacheKey> {
+            let page_ref = session.pages().get(index).copied()?;
+            Some(TextCacheKey {
+                page_id: page_ref.id,
+                rotation: effective_rotation(page_ref.rotation, view.view_rotation),
+            })
+        };
+
         // Text selection interaction: a left press arms a drag; moving past
         // the threshold turns it into a glyph-range selection on that page.
-        let allow_text_interaction = env.text_interaction_enabled;
-        if let Some(pointer) = ui
-            .input(|i| i.pointer.latest_pos())
-            .filter(|_| allow_text_interaction)
-        {
+        let allow_text_interaction = env.text_interaction_enabled && !env.region_tool.active;
+        if let Some(pointer) = pointer_opt.filter(|_| allow_text_interaction) {
             let contains_pointer = response.rect.contains(pointer);
-            let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
-            let primary_down = ui.input(|i| i.pointer.primary_down());
-            let primary_released = ui.input(|i| i.pointer.primary_released());
-            let page_at = |position: Pos2| -> Option<usize> {
-                (0..page_count).find(|&index| {
-                    if layout.origins.len() <= index || layout.sizes_px.len() <= index {
-                        return false;
-                    }
-                    let rect = Rect::from_min_size(
-                        origin + egui::vec2(layout.origins[index].x, layout.origins[index].y),
-                        egui::vec2(layout.sizes_px[index][0], layout.sizes_px[index][1]),
-                    );
-                    rect.contains(position)
-                })
-            };
-            let page_screen_origin = |index: usize| -> Pos2 {
-                origin + egui::vec2(layout.origins[index].x, layout.origins[index].y)
-            };
-            let layer_key_for = |index: usize| -> Option<TextCacheKey> {
-                let page_ref = session.pages().get(index).copied()?;
-                Some(TextCacheKey {
-                    page_id: page_ref.id,
-                    rotation: effective_rotation(page_ref.rotation, view.view_rotation),
-                })
-            };
 
             if primary_pressed && contains_pointer {
                 // A new press always clears the previous selection; a plain
@@ -4789,6 +5940,81 @@ fn show_tab_canvas(ui: &mut Ui, tab: &mut DocumentTab, available: Vec2, env: &mu
             }
         }
 
+        // Region tool: crosshair drag creates a clamped marquee selection.
+        let mut region_preview: Option<Rect> = None;
+        let allow_region_interaction = env.text_interaction_enabled && env.region_tool.active;
+        if allow_region_interaction {
+            if let Some(pointer) = pointer_opt {
+                let contains_pointer = response.rect.contains(pointer);
+                if contains_pointer {
+                    ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                }
+                if primary_pressed && contains_pointer {
+                    if let Some(page_index) = page_at(pointer) {
+                        if let Some(page_ref) = session.pages().get(page_index).copied() {
+                            env.region_tool.drag = Some(RegionDrag {
+                                page_index,
+                                page_id: page_ref.id,
+                                start_screen: pointer,
+                            });
+                            env.region_tool.selection = None;
+                        }
+                    }
+                }
+                if primary_down {
+                    if let Some(drag) = env.region_tool.drag.as_ref() {
+                        let index = drag.page_index;
+                        if index < page_count {
+                            let page_origin_screen = page_screen_origin(index);
+                            let displayed = displayed_size_pt(bases[index], rotations[index]);
+                            if let Some(rect_pt) = region_to_display_rect(
+                                page_origin_screen,
+                                zoom,
+                                displayed,
+                                drag.start_screen,
+                                pointer,
+                            ) {
+                                region_preview =
+                                    Some(region_screen_rect(page_origin_screen, zoom, rect_pt));
+                            }
+                        }
+                    }
+                }
+                if primary_released || !primary_down {
+                    if let Some(drag) = env.region_tool.drag.take() {
+                        let index = drag.page_index;
+                        let valid_page = index < page_count
+                            && session
+                                .pages()
+                                .get(index)
+                                .is_some_and(|page_ref| page_ref.id == drag.page_id);
+                        if valid_page {
+                            let page_origin_screen = page_screen_origin(index);
+                            let displayed = displayed_size_pt(bases[index], rotations[index]);
+                            if let Some(rect_pt) = region_to_display_rect(
+                                page_origin_screen,
+                                zoom,
+                                displayed,
+                                drag.start_screen,
+                                pointer,
+                            ) {
+                                env.region_tool.selection = Some(RegionSelection {
+                                    page_index: index,
+                                    page_id: drag.page_id,
+                                    rect_display_pt: rect_pt,
+                                    dpi: DEFAULT_REGION_DPI,
+                                });
+                            }
+                        }
+                    }
+                }
+            } else if primary_released || !primary_down {
+                // Pointer left the window while dragging: drop the drag
+                // cleanly instead of keeping it stuck.
+                env.region_tool.drag = None;
+            }
+        }
+
         // Highlights above the page textures: search matches first, then the
         // active selection so it stays visible over a match.
         for index in range {
@@ -4845,6 +6071,58 @@ fn show_tab_canvas(ui: &mut Ui, tab: &mut DocumentTab, available: Vec2, env: &mu
                     }
                 }
             }
+        }
+
+        // Region selection overlay and live drag preview.
+        if let Some(selection) = env.region_tool.selection.as_ref() {
+            if let Some(page_ref) = session.pages().get(selection.page_index) {
+                if page_ref.id == selection.page_id
+                    && selection.page_index < layout.origins.len()
+                    && selection.page_index < layout.sizes_px.len()
+                {
+                    let page_origin_screen = origin
+                        + egui::vec2(
+                            layout.origins[selection.page_index].x,
+                            layout.origins[selection.page_index].y,
+                        );
+                    let page_rect = Rect::from_min_size(
+                        page_origin_screen,
+                        egui::vec2(
+                            layout.sizes_px[selection.page_index][0],
+                            layout.sizes_px[selection.page_index][1],
+                        ),
+                    );
+                    let screen =
+                        region_screen_rect(page_origin_screen, zoom, selection.rect_display_pt)
+                            .intersect(page_rect);
+                    if screen.is_positive() {
+                        painter.rect_filled(
+                            screen,
+                            0.0,
+                            Color32::from_rgba_unmultiplied(60, 140, 255, 45),
+                        );
+                        painter.rect_stroke(
+                            screen,
+                            0.0,
+                            Stroke::new(1.5, Color32::from_rgb(60, 140, 255)),
+                            StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(preview) = region_preview {
+            painter.rect_filled(
+                preview,
+                0.0,
+                Color32::from_rgba_unmultiplied(60, 140, 255, 50),
+            );
+            painter.rect_stroke(
+                preview,
+                0.0,
+                Stroke::new(1.5, Color32::from_rgb(60, 140, 255)),
+                StrokeKind::Inside,
+            );
         }
     });
     let actual_offset = output.state.clamped_offset().y;
@@ -5092,6 +6370,207 @@ fn default_text_name(tab: &DocumentTab, selection: bool) -> String {
     } else {
         format!("{base}-стр{}.txt", tab.view.current_page + 1)
     }
+}
+
+fn conversion_job_label(indices: &[usize], total_pages: usize) -> String {
+    if indices.len() == 1 {
+        format!("Страница {}", indices[0] + 1)
+    } else if indices.len() == total_pages && total_pages > 1 {
+        "Весь документ".to_string()
+    } else {
+        format!("Страниц: {}", indices.len())
+    }
+}
+
+fn region_document_text(document: &Document) -> String {
+    document
+        .pages
+        .iter()
+        .map(page_plain_text)
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn encode_rendered_png(rendered: &RenderedPage) -> Result<Vec<u8>, String> {
+    let width = u32::try_from(rendered.width)
+        .map_err(|_| "некорректный размер изображения области".to_string())?;
+    let height = u32::try_from(rendered.height)
+        .map_err(|_| "некорректный размер изображения области".to_string())?;
+    let expected = rendered
+        .width
+        .checked_mul(rendered.height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "некорректный размер изображения области".to_string())?;
+    if width == 0 || height == 0 || rendered.rgba.len() != expected {
+        return Err("некорректный размер изображения области".to_string());
+    }
+    let image = image::RgbaImage::from_raw(width, height, rendered.rgba.clone())
+        .ok_or_else(|| "некорректный размер изображения области".to_string())?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .map_err(|err| format!("не удалось закодировать PNG: {err}"))?;
+    Ok(cursor.into_inner())
+}
+
+fn encode_rendered_jpeg(rendered: &RenderedPage) -> Result<Vec<u8>, String> {
+    let width = u32::try_from(rendered.width)
+        .map_err(|_| "некорректный размер изображения области".to_string())?;
+    let height = u32::try_from(rendered.height)
+        .map_err(|_| "некорректный размер изображения области".to_string())?;
+    let expected = rendered
+        .width
+        .checked_mul(rendered.height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "некорректный размер изображения области".to_string())?;
+    if width == 0 || height == 0 || rendered.rgba.len() != expected {
+        return Err("некорректный размер изображения области".to_string());
+    }
+    let mut rgb = Vec::with_capacity(rendered.width * rendered.height * 3);
+    for pixel in rendered.rgba.as_chunks::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        let blend = |channel: u8| -> u8 {
+            ((u32::from(channel) * alpha + 255 * (255 - alpha)) / 255) as u8
+        };
+        rgb.push(blend(pixel[0]));
+        rgb.push(blend(pixel[1]));
+        rgb.push(blend(pixel[2]));
+    }
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+    encoder
+        .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        .map_err(|err| format!("не удалось закодировать JPEG: {err}"))?;
+    Ok(out)
+}
+
+fn encode_rendered_image(
+    rendered: &RenderedPage,
+    format: ImageExportFormat,
+) -> Result<Vec<u8>, String> {
+    match format {
+        ImageExportFormat::Png => encode_rendered_png(rendered),
+        ImageExportFormat::Jpeg => encode_rendered_jpeg(rendered),
+    }
+}
+
+fn copy_rendered_to_clipboard(rendered: &RenderedPage) -> Result<(), String> {
+    let bytes = encode_rendered_png(rendered)?;
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|err| format!("буфер обмена недоступен: {err}"))?;
+    clipboard
+        .set_image(arboard::ImageData {
+            width: rendered.width,
+            height: rendered.height,
+            bytes: std::borrow::Cow::Owned(bytes),
+        })
+        .map_err(|err| err.to_string())
+}
+
+fn image_extension(format: ImageExportFormat) -> &'static str {
+    match format {
+        ImageExportFormat::Png => "png",
+        ImageExportFormat::Jpeg => "jpg",
+    }
+}
+
+fn image_format_label(format: ImageExportFormat) -> &'static str {
+    match format {
+        ImageExportFormat::Png => "PNG",
+        ImageExportFormat::Jpeg => "JPEG",
+    }
+}
+
+fn default_region_name(tab: &DocumentTab, format: ImageExportFormat) -> String {
+    format!(
+        "{}-region.{}",
+        text_export_base_name(tab),
+        image_extension(format)
+    )
+}
+
+fn ask_image_save_path(format: ImageExportFormat, default_name: &str) -> Option<PathBuf> {
+    let extension = image_extension(format);
+    let label = image_format_label(format);
+    let mut path = rfd::FileDialog::new()
+        .set_title(format!("Сохранить область ({label})"))
+        .add_filter(label, &[extension])
+        .set_file_name(default_name)
+        .save_file()?;
+    if path.extension().is_none() {
+        path.set_extension(extension);
+    }
+    Some(path)
+}
+
+fn validate_dpi_value(value: f32) -> Result<f32, String> {
+    if !value.is_finite() || !(MIN_EXPORT_DPI..=MAX_EXPORT_DPI).contains(&value) {
+        Err(format!(
+            "DPI должен быть в диапазоне от {:.0} до {:.0}",
+            MIN_EXPORT_DPI, MAX_EXPORT_DPI
+        ))
+    } else {
+        Ok(value)
+    }
+}
+
+fn parse_dpi_input(text: &str) -> Result<f32, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "Укажите DPI (от {:.0} до {:.0})",
+            MIN_EXPORT_DPI, MAX_EXPORT_DPI
+        ));
+    }
+    let value: f32 = trimmed.parse().map_err(|_| {
+        format!("DPI должен быть числом от {MIN_EXPORT_DPI:.0} до {MAX_EXPORT_DPI:.0}")
+    })?;
+    validate_dpi_value(value)
+}
+
+fn page_export_scope(tab: &DocumentTab) -> (Vec<usize>, String) {
+    let count = tab.session.page_count();
+    let selected: Vec<usize> = tab
+        .selection
+        .selected()
+        .iter()
+        .copied()
+        .filter(|&index| index < count)
+        .collect();
+    if selected.is_empty() {
+        ((0..count).collect(), "Все страницы".to_string())
+    } else {
+        let label = format!("Выбранные страницы ({})", selected.len());
+        (selected, label)
+    }
+}
+
+fn validate_page_export_dialog(dialog: &PageExportDialog) -> Result<PageExportSettings, String> {
+    let pattern = dialog.pattern.trim();
+    if pattern.is_empty() {
+        return Err("Укажите шаблон имени файла".to_string());
+    }
+    if pattern.contains('/') || pattern.contains('\\') {
+        return Err("Шаблон имени не должен содержать / или \\".to_string());
+    }
+    let out_dir = dialog
+        .out_dir
+        .clone()
+        .ok_or_else(|| "Выберите папку для сохранения".to_string())?;
+    if !out_dir.is_dir() {
+        return Err("Выбранная папка не существует".to_string());
+    }
+    let scale = if dialog.use_original {
+        ExportScale::Original
+    } else {
+        ExportScale::Dpi(parse_dpi_input(&dialog.dpi_text)?)
+    };
+    Ok(PageExportSettings {
+        scale,
+        out_dir,
+        pattern: pattern.to_string(),
+    })
 }
 
 fn ask_convert_save_path(format: TargetFormat, default_name: &str) -> Option<PathBuf> {
@@ -7363,5 +8842,752 @@ mod tests {
         assert_eq!(app2.conversion_jobs[1].state, JobState::Cancelled);
         assert!(app2.error_dialog.is_none());
         assert!(app.tabs[0].session.ocr_for_page_index(1).is_some());
+    }
+
+    #[test]
+    fn region_dpi_parsing_export_validation_and_image_encoders() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(parse_dpi_input("144").unwrap(), 144.0);
+        assert_eq!(parse_dpi_input(" 72 ").unwrap(), 72.0);
+        assert_eq!(parse_dpi_input("600").unwrap(), 600.0);
+        assert_eq!(parse_dpi_input("144.5").unwrap(), 144.5);
+        for invalid in ["", "  ", "71", "600.5", "601", "abc", "NaN", "inf", "1e9"] {
+            assert!(
+                parse_dpi_input(invalid).is_err(),
+                "expected invalid DPI for {invalid:?}"
+            );
+        }
+
+        // PNG/JPEG encoders produce decodable images; JPEG flattens alpha on white.
+        let rendered = RenderedPage {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 0, 0, 0, 255, 255],
+        };
+        let png = encode_rendered_png(&rendered).unwrap();
+        let decoded_png = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(decoded_png.dimensions(), (2, 1));
+        assert_eq!(decoded_png.get_pixel(0, 0).0, [255, 0, 0, 0]);
+        let jpeg = encode_rendered_jpeg(&rendered).unwrap();
+        let decoded_jpeg = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+        assert_eq!(decoded_jpeg.dimensions(), (2, 1));
+        let white = decoded_jpeg.get_pixel(0, 0).0;
+        assert!(
+            white.iter().all(|&channel| channel >= 245),
+            "transparent pixel must flatten to white: {white:?}"
+        );
+        let blue = decoded_jpeg.get_pixel(1, 0).0;
+        assert!(blue[2] > 200 && blue[0] < 40, "blue pixel: {blue:?}");
+
+        // Page export dialog validation.
+        let temp = tempfile::tempdir().unwrap();
+        let mut dialog = PageExportDialog {
+            tab_id: 1,
+            indices: vec![0],
+            scope_label: "Все страницы".to_string(),
+            format: ImageExportFormat::Png,
+            use_original: false,
+            dpi_text: "144".to_string(),
+            out_dir: Some(temp.path().to_path_buf()),
+            pattern: "{name}-page-{n}".to_string(),
+            error: None,
+        };
+        let settings = validate_page_export_dialog(&dialog).unwrap();
+        assert_eq!(settings.scale, ExportScale::Dpi(144.0));
+        assert_eq!(settings.pattern, "{name}-page-{n}");
+
+        dialog.use_original = true;
+        dialog.dpi_text = "not-a-dpi".to_string();
+        assert_eq!(
+            validate_page_export_dialog(&dialog).unwrap().scale,
+            ExportScale::Original
+        );
+        dialog.use_original = false;
+        assert!(validate_page_export_dialog(&dialog).is_err());
+        dialog.dpi_text = "144".to_string();
+        dialog.pattern = "  ".to_string();
+        assert!(validate_page_export_dialog(&dialog).is_err());
+        dialog.pattern = "sub/dir-{n}".to_string();
+        assert!(validate_page_export_dialog(&dialog).is_err());
+        dialog.pattern = "{name}-{n}".to_string();
+        dialog.out_dir = None;
+        assert!(validate_page_export_dialog(&dialog).is_err());
+        dialog.out_dir = Some(temp.path().join("missing-dir"));
+        assert!(validate_page_export_dialog(&dialog).is_err());
+        dialog.out_dir = Some(temp.path().to_path_buf());
+
+        // Scope selection: no selected pages -> all; selected -> only selected.
+        let (mut app, _tab_id) = synthetic_app_with_tab(3);
+        let (indices, label) = page_export_scope(&app.tabs[0]);
+        assert_eq!(indices, vec![0, 1, 2]);
+        assert_eq!(label, "Все страницы");
+        app.tabs[0].selection.click(1, false, false);
+        let (indices, label) = page_export_scope(&app.tabs[0]);
+        assert_eq!(indices, vec![1]);
+        assert_eq!(label, "Выбранные страницы (1)");
+    }
+
+    #[test]
+    fn region_selection_clears_on_zoom_rotate_toggle_and_escape() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ctx = Context::default();
+        let (mut app, _tab_id) = synthetic_app_with_tab(2);
+        let page_id = app.tabs[0].session.pages()[0].id;
+        let selection = RegionSelection {
+            page_index: 0,
+            page_id,
+            rect_display_pt: [10.0, 10.0, 100.0, 80.0],
+            dpi: DEFAULT_REGION_DPI,
+        };
+
+        app.apply_action(Action::ToggleRegionTool, &ctx);
+        assert!(app.region_tool.active);
+        app.region_tool.selection = Some(selection.clone());
+        app.apply_action(Action::ZoomDelta(0.1), &ctx);
+        assert!(app.region_tool.selection.is_none());
+        assert!(app.region_tool.active);
+
+        app.region_tool.selection = Some(selection.clone());
+        app.apply_action(Action::Rotate(90), &ctx);
+        assert!(app.region_tool.selection.is_none());
+        assert_eq!(app.tabs[0].view.view_rotation, 90);
+
+        app.region_tool.selection = Some(selection.clone());
+        app.apply_action(Action::ToggleRegionTool, &ctx);
+        assert!(!app.region_tool.active);
+        assert!(app.region_tool.selection.is_none());
+
+        app.apply_action(Action::ToggleRegionTool, &ctx);
+        app.region_tool.selection = Some(selection.clone());
+        key_frame(&mut app, &ctx, Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.region_tool.active);
+        assert!(app.region_tool.selection.is_none());
+        assert!(app.region_tool.drag.is_none());
+    }
+
+    #[test]
+    fn region_save_renders_png_and_jpeg_and_validates_dpi() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let png_path = temp.path().join("photo.png");
+        png(&png_path, 160, 120, [20, 80, 200, 255]);
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![png_path]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.loading_probe.is_none() && tab.session.page_count() == 1)
+            }),
+            "image tab did not load: {:?}",
+            app.error_dialog
+        );
+        let page_id = app.tabs[0].session.pages()[0].id;
+        app.region_tool.active = true;
+        app.region_tool.selection = Some(RegionSelection {
+            page_index: 0,
+            page_id,
+            rect_display_pt: [0.0, 0.0, 60.0, 45.0],
+            dpi: DEFAULT_REGION_DPI,
+        });
+
+        // Copy dispatch goes through the worker; remove the pending entry
+        // before polling so the harness never touches the system clipboard.
+        app.copy_region_image();
+        assert_eq!(app.pending_regions.len(), 1);
+        let (copy_request, request) = app
+            .pending_regions
+            .iter()
+            .next()
+            .map(|(id, request)| (*id, format!("{request:?}")))
+            .unwrap();
+        assert!(request.contains("CopyImage"), "request: {request}");
+        app.pending_regions.remove(&copy_request);
+        assert!(app
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Копирование"));
+
+        // PNG at 72 dpi: 60x45 pt -> 60x45 px.
+        let out_png = temp.path().join("region.png");
+        assert!(app.start_region_save(ImageExportFormat::Png, 72.0, out_png.clone()));
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.pending_regions.is_empty()
+                    && app
+                        .notice
+                        .as_deref()
+                        .is_some_and(|notice| notice.contains("Изображение сохранено"))
+            }),
+            "PNG region save did not finish: {:?}",
+            app.error_dialog
+        );
+        assert!(out_png.is_file());
+        assert_eq!(image::image_dimensions(&out_png).unwrap(), (60, 45));
+
+        // JPEG at 144 dpi: 60x45 pt -> 120x90 px.
+        let out_jpg = temp.path().join("region.jpg");
+        assert!(app.start_region_save(ImageExportFormat::Jpeg, 144.0, out_jpg.clone()));
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.pending_regions.is_empty()
+                    && app
+                        .notice
+                        .as_deref()
+                        .is_some_and(|notice| notice.contains("Изображение сохранено"))
+            }),
+            "JPEG region save did not finish: {:?}",
+            app.error_dialog
+        );
+        assert!(out_jpg.is_file());
+        assert_eq!(image::image_dimensions(&out_jpg).unwrap(), (120, 90));
+        let decoded = image::open(&out_jpg).unwrap().to_rgb8();
+        let pixel = decoded.get_pixel(10, 10).0;
+        assert!(
+            pixel[2] > 180 && pixel[0] < 60,
+            "saved crop should keep the page color: {pixel:?}"
+        );
+
+        // Invalid DPI is rejected before rendering.
+        let out_bad = temp.path().join("bad.png");
+        assert!(!app.start_region_save(ImageExportFormat::Png, 10.0, out_bad.clone()));
+        assert!(!out_bad.exists());
+        assert!(app
+            .error_dialog
+            .as_deref()
+            .is_some_and(|message| message.contains("72") && message.contains("600")));
+        app.error_dialog = None;
+        app.last_error = None;
+
+        // Save dialog validates DPI text and keeps the modal open on error.
+        app.region_save_dialog = Some(RegionSaveDialog {
+            format: ImageExportFormat::Png,
+            dpi_text: "10".to_string(),
+            error: None,
+        });
+        app.confirm_region_save_dialog();
+        assert!(app.region_save_dialog.is_some());
+        assert!(app
+            .region_save_dialog
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("72")));
+    }
+
+    fn region_ocr_action_helper() -> (RegionOcrAction, mpsc::Sender<OcrUpdate>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            RegionOcrAction {
+                temp_dir: tempfile::tempdir().unwrap(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                phase: OcrPhase::Preparing,
+                updates: Some(rx),
+            },
+            tx,
+        )
+    }
+
+    #[test]
+    fn region_ocr_result_states_save_md_docx_and_show_empty_or_errors() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _tab_id) = synthetic_app_with_tab(1);
+
+        let (action, tx) = region_ocr_action_helper();
+        app.region_ocr_action = Some(action);
+        tx.send(OcrUpdate::Running {
+            fraction: 0.4,
+            stage: "ocr".to_string(),
+        })
+        .unwrap();
+        app.poll_region_ocr_action();
+        match app.region_ocr_action.as_ref().map(|action| &action.phase) {
+            Some(OcrPhase::Running { fraction, stage }) => {
+                assert!((fraction - 0.4).abs() < 1e-9);
+                assert_eq!(stage, "ocr");
+            }
+            _ => panic!("running progress was not applied"),
+        }
+        let document = Document {
+            pages: vec![
+                (*ocr_test_page("Region alpha")).clone(),
+                (*ocr_test_page("Region beta")).clone(),
+            ],
+            ..Document::default()
+        };
+        tx.send(OcrUpdate::Completed(document)).unwrap();
+        app.poll_region_ocr_action();
+        assert!(app.region_ocr_action.is_none());
+        let result = app.region_ocr_result.as_ref().expect("result modal state");
+        assert_eq!(result.text, "Region alpha\n\nRegion beta");
+        assert!(app.error_dialog.is_none());
+
+        let md_path = temp.path().join("region.md");
+        app.save_region_ocr_result(TargetFormat::Md, &md_path);
+        let markdown = std::fs::read_to_string(&md_path).unwrap();
+        assert!(markdown.contains("Region alpha") && markdown.contains("Region beta"));
+        assert!(app
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Результат OCR сохранён")));
+
+        let docx_path = temp.path().join("region.docx");
+        app.save_region_ocr_result(TargetFormat::Docx, &docx_path);
+        let bytes = std::fs::read(&docx_path).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("word/document.xml").unwrap(), &mut xml)
+            .unwrap();
+        assert!(xml.contains("Region alpha") && xml.contains("Region beta"));
+
+        // Empty OCR is shown as an empty result (result modal state keeps it).
+        let (action, tx) = region_ocr_action_helper();
+        app.region_ocr_result = None;
+        app.region_ocr_action = Some(action);
+        let empty = Document {
+            pages: vec![(*ocr_test_page("   ")).clone()],
+            ..Document::default()
+        };
+        tx.send(OcrUpdate::Completed(empty)).unwrap();
+        app.poll_region_ocr_action();
+        assert!(app
+            .region_ocr_result
+            .as_ref()
+            .is_some_and(|result| result.text.trim().is_empty()));
+        assert!(app.error_dialog.is_none());
+
+        // Failed OCR clears the result and shows the error modal.
+        let (action, tx) = region_ocr_action_helper();
+        app.region_ocr_result = None;
+        app.region_ocr_action = Some(action);
+        tx.send(OcrUpdate::Failed("parse failed".to_string()))
+            .unwrap();
+        app.poll_region_ocr_action();
+        assert!(app.region_ocr_result.is_none());
+        assert!(app
+            .error_dialog
+            .as_deref()
+            .is_some_and(|message| message.contains("parse failed")));
+        app.error_dialog = None;
+        app.last_error = None;
+
+        // Cancelled OCR is a notice.
+        let (action, tx) = region_ocr_action_helper();
+        app.region_ocr_action = Some(action);
+        tx.send(OcrUpdate::Cancelled).unwrap();
+        app.poll_region_ocr_action();
+        assert!(app.region_ocr_action.is_none());
+        assert!(app
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("отменено")));
+    }
+
+    #[test]
+    fn region_ocr_missing_unidoc_shows_explicit_prompt_and_resume_starts_render() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let missing_dir = temp.path().join("missing-unidoc");
+        let _env = EnvGuard::set("PDFTOALL_UNIDOC_DIR", missing_dir.to_str().unwrap());
+        let (mut app, tab_id) = synthetic_app_with_tab(1);
+        assert!(!app.unidoc_status.installed);
+        let page_id = app.tabs[0].session.pages()[0].id;
+        app.region_tool.active = true;
+        app.region_tool.selection = Some(RegionSelection {
+            page_index: 0,
+            page_id,
+            rect_display_pt: [5.0, 6.0, 50.0, 40.0],
+            dpi: DEFAULT_REGION_DPI,
+        });
+        app.start_region_ocr();
+        assert!(app.region_ocr_action.is_none());
+        assert!(!missing_dir.exists());
+        let modal = app.install_modal.as_ref().expect("install prompt");
+        assert!(matches!(modal.phase, InstallPhase::Prompt));
+        let pending = modal.pending.clone().expect("pending region OCR");
+        match &pending {
+            PendingAfterInstall::RegionOcr {
+                tab_id: id,
+                page_index,
+                page_id: id_page,
+                rect_display_pt,
+                dpi,
+            } => {
+                assert_eq!(*id, tab_id);
+                assert_eq!(*page_index, 0);
+                assert_eq!(*id_page, page_id);
+                assert_eq!(*rect_display_pt, [5.0, 6.0, 50.0, 40.0]);
+                assert_eq!(*dpi, DEFAULT_REGION_DPI);
+            }
+            _ => panic!("expected pending region OCR"),
+        }
+        app.install_modal = None;
+        app.resume_pending_after_install(pending);
+        assert!(matches!(
+            app.region_ocr_action.as_ref().map(|action| &action.phase),
+            Some(OcrPhase::Preparing)
+        ));
+        assert_eq!(app.pending_regions.len(), 1);
+        assert!(app
+            .pending_regions
+            .values()
+            .next()
+            .is_some_and(|request| matches!(request, RegionRequest::Ocr)));
+        assert!(!missing_dir.exists());
+    }
+
+    #[test]
+    fn page_export_dialog_exports_image_pages_and_reports_result() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let png_path = temp.path().join("photo.png");
+        png(&png_path, 80, 60, [40, 180, 90, 255]);
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![png_path]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs
+                    .first()
+                    .is_some_and(|tab| tab.loading_probe.is_none() && tab.session.page_count() == 1)
+            }),
+            "image tab did not load: {:?}",
+            app.error_dialog
+        );
+        let tab_id = app.tabs[0].id;
+
+        // DPI 72, PNG: 80x60 px at 96 dpi -> 60x45 pt -> 60x45 px.
+        app.page_export_dialog = Some(PageExportDialog {
+            tab_id,
+            indices: vec![0],
+            scope_label: "Все страницы".to_string(),
+            format: ImageExportFormat::Png,
+            use_original: false,
+            dpi_text: "72".to_string(),
+            out_dir: Some(temp.path().to_path_buf()),
+            pattern: "{name}-page-{n}".to_string(),
+            error: None,
+        });
+        app.confirm_page_export_dialog();
+        assert!(app.page_export_dialog.is_none());
+        assert_eq!(app.pending_page_exports.len(), 1);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.pending_page_exports.is_empty()
+                    && app
+                        .notice
+                        .as_deref()
+                        .is_some_and(|notice| notice.contains("Экспортировано страниц: 1"))
+            }),
+            "page export did not finish: {:?}",
+            app.error_dialog
+        );
+        let exported_png = temp.path().join("photo-page-1.png");
+        assert!(exported_png.is_file());
+        assert_eq!(image::image_dimensions(&exported_png).unwrap(), (60, 45));
+
+        // «Как оригинал»: JPEG at natural 96 dpi pixels (80x60); DPI text is ignored.
+        app.page_export_dialog = Some(PageExportDialog {
+            tab_id,
+            indices: vec![0],
+            scope_label: "Все страницы".to_string(),
+            format: ImageExportFormat::Jpeg,
+            use_original: true,
+            dpi_text: "invalid".to_string(),
+            out_dir: Some(temp.path().to_path_buf()),
+            pattern: "orig-{n}".to_string(),
+            error: None,
+        });
+        app.confirm_page_export_dialog();
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.pending_page_exports.is_empty()
+                    && app
+                        .notice
+                        .as_deref()
+                        .is_some_and(|notice| notice.contains("Экспортировано страниц: 1"))
+            }),
+            "original export did not finish: {:?}",
+            app.error_dialog
+        );
+        let exported_jpg = temp.path().join("orig-1.jpg");
+        assert!(exported_jpg.is_file());
+        assert_eq!(image::image_dimensions(&exported_jpg).unwrap(), (80, 60));
+
+        // Validation errors keep the dialog open with a message and send nothing.
+        app.page_export_dialog = Some(PageExportDialog {
+            tab_id,
+            indices: vec![0],
+            scope_label: "Все страницы".to_string(),
+            format: ImageExportFormat::Png,
+            use_original: false,
+            dpi_text: "144".to_string(),
+            out_dir: None,
+            pattern: "{name}-page-{n}".to_string(),
+            error: None,
+        });
+        app.confirm_page_export_dialog();
+        assert!(app.pending_page_exports.is_empty());
+        assert!(app.page_export_dialog.is_some());
+        assert!(app
+            .page_export_dialog
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("папку")));
+        app.page_export_dialog = None;
+
+        // Worker result errors surface in the error modal.
+        let request = app.alloc_request_id();
+        app.pending_page_exports.insert(
+            request,
+            PendingPageExport {
+                out_dir: temp.path().to_path_buf(),
+            },
+        );
+        app.on_images_exported(request, Err("disk full".to_string()));
+        assert!(app.pending_page_exports.is_empty());
+        assert!(app
+            .error_dialog
+            .as_deref()
+            .is_some_and(|message| message.contains("disk full")));
+    }
+
+    #[test]
+    fn whole_document_convert_uses_all_pages_and_missing_unidoc_prompt() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let (mut app, _tab_id) = synthetic_app_with_tab(3);
+        let page_ids: Vec<PageId> = app.tabs[0]
+            .session
+            .pages()
+            .iter()
+            .map(|page| page.id)
+            .collect();
+        for (index, text) in ["First page", "Second page", "Third page"]
+            .iter()
+            .enumerate()
+        {
+            app.tabs[0]
+                .session
+                .set_ocr(page_ids[index], ocr_test_page(text));
+        }
+        // Only page 0 is selected, yet whole-document conversion must export all.
+        app.tabs[0].selection.click(0, false, false);
+        let target = temp.path().join("whole.md");
+        app.start_whole_document_conversion(TargetFormat::Md, target.clone());
+        assert_eq!(app.conversion_jobs.len(), 1);
+        assert_eq!(app.conversion_jobs[0].label, "Весь документ");
+        let start = Instant::now();
+        loop {
+            for job in &mut app.conversion_jobs {
+                job.poll();
+            }
+            if app
+                .conversion_jobs
+                .first()
+                .is_some_and(|job| job.is_terminal())
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "whole-document conversion stuck: {:?}",
+                app.conversion_jobs.first().map(|job| job.state.clone())
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.conversion_jobs[0].state,
+            JobState::Done {
+                target: target.clone()
+            }
+        );
+        let markdown = std::fs::read_to_string(&target).unwrap();
+        for text in ["First page", "Second page", "Third page"] {
+            assert!(markdown.contains(text), "missing {text:?}: {markdown}");
+        }
+        drop(app);
+
+        // Without cached OCR on all pages, UniDoc is required for every page.
+        let (_guard, missing_dir) = {
+            let missing = temp.path().join("missing-unidoc");
+            (
+                EnvGuard::set("PDFTOALL_UNIDOC_DIR", missing.to_str().unwrap()),
+                missing,
+            )
+        };
+        let (mut app, _tab_id) = synthetic_app_with_tab(2);
+        let page_ids: Vec<PageId> = app.tabs[0]
+            .session
+            .pages()
+            .iter()
+            .map(|page| page.id)
+            .collect();
+        app.tabs[0].selection.click(0, false, false);
+        let target = temp.path().join("whole.docx");
+        app.start_whole_document_conversion(TargetFormat::Docx, target.clone());
+        assert!(app.conversion_jobs.is_empty());
+        assert!(!target.exists());
+        assert!(!missing_dir.exists());
+        let modal = app.install_modal.as_ref().expect("install prompt");
+        assert!(matches!(modal.phase, InstallPhase::Prompt));
+        match modal.pending.clone().expect("pending conversion") {
+            PendingAfterInstall::Convert {
+                format,
+                target: pending_target,
+                page_ids: pending_pages,
+                ..
+            } => {
+                assert_eq!(format, TargetFormat::Docx);
+                assert_eq!(pending_target, target);
+                assert_eq!(pending_pages, page_ids);
+            }
+            other => panic!("unexpected pending: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn print_materialization_route_temp_cleanup_and_errors() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut app, _tab_id) = synthetic_app_with_tab(1);
+        app.trigger_print();
+        assert_eq!(app.pending_prints.len(), 1);
+        assert!(app
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Подготовка печати")));
+        let request_id = *app.pending_prints.keys().next().unwrap();
+        let request = app.pending_prints.remove(&request_id).unwrap();
+        let pdf_path = request.temp_dir.path().join("print.pdf");
+        let temp_dir_path = request.temp_dir.path().to_path_buf();
+        assert!(temp_dir_path.is_dir());
+        drop(request);
+        assert!(!temp_dir_path.exists());
+        assert!(!pdf_path.exists());
+
+        // Write failure is surfaced and the temporary PDF is cleaned up.
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let out = dir.path().join("print.pdf");
+        std::fs::write(&out, b"%PDF-1.4").unwrap();
+        app.handle_print_written(&out, Err("disk full".to_string()), dir);
+        assert!(!dir_path.exists());
+        assert!(app
+            .error_dialog
+            .as_deref()
+            .is_some_and(|message| message.contains("disk full")));
+        app.error_dialog = None;
+        app.last_error = None;
+
+        // Success handler calls the platform print helper; a missing PDF path
+        // makes the helper fail before touching the OS print dialog.
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let missing_pdf = dir.path().join("missing.pdf");
+        app.handle_print_written(&missing_pdf, Ok(()), dir);
+        assert!(!dir_path.exists());
+        assert!(app
+            .error_dialog
+            .as_deref()
+            .is_some_and(|message| message.contains("напечатать")));
+    }
+
+    #[test]
+    fn region_overlay_action_bar_and_modals_render_headlessly() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let png_path = temp.path().join("render.png");
+        png(&png_path, 64, 48, [80, 120, 160, 255]);
+        let ctx = Context::default();
+        let mut app = Page2BitApp::with_paths(vec![png_path]);
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.tabs.first().is_some_and(|tab| {
+                    tab.loading_probe.is_none()
+                        && tab.session.page_count() == 1
+                        && !tab.textures.is_empty()
+                })
+            }),
+            "image tab did not render: {:?}",
+            app.error_dialog
+        );
+        let tab_id = app.tabs[0].id;
+        let page_id = app.tabs[0].session.pages()[0].id;
+        app.region_tool.active = true;
+        app.region_tool.selection = Some(RegionSelection {
+            page_index: 0,
+            page_id,
+            rect_display_pt: [2.0, 2.0, 30.0, 24.0],
+            dpi: DEFAULT_REGION_DPI,
+        });
+        frame(&mut app, &ctx);
+        assert!(app.error_dialog.is_none());
+
+        app.region_save_dialog = Some(RegionSaveDialog {
+            format: ImageExportFormat::Png,
+            dpi_text: "144".to_string(),
+            error: None,
+        });
+        frame(&mut app, &ctx);
+        assert!(app.region_save_dialog.is_some());
+        app.region_save_dialog = None;
+
+        app.page_export_dialog = Some(PageExportDialog {
+            tab_id,
+            indices: vec![0],
+            scope_label: "Все страницы".to_string(),
+            format: ImageExportFormat::Jpeg,
+            use_original: false,
+            dpi_text: "144".to_string(),
+            out_dir: Some(temp.path().to_path_buf()),
+            pattern: "{name}-page-{n}".to_string(),
+            error: None,
+        });
+        frame(&mut app, &ctx);
+        assert!(app.page_export_dialog.is_some());
+        app.page_export_dialog = None;
+
+        app.region_ocr_result = Some(RegionOcrResult {
+            document: Document::default(),
+            text: "Распознанный текст".to_string(),
+        });
+        frame(&mut app, &ctx);
+        assert!(app.region_ocr_result.is_some());
+        app.region_ocr_result = Some(RegionOcrResult {
+            document: Document::default(),
+            text: "   ".to_string(),
+        });
+        frame(&mut app, &ctx);
+        assert!(app.region_ocr_result.is_some());
+        app.region_ocr_result = None;
+
+        let (action, _tx) = region_ocr_action_helper();
+        app.region_ocr_action = Some(action);
+        frame(&mut app, &ctx);
+        assert!(app.region_ocr_action.is_some());
+        app.region_ocr_action = None;
+        assert!(app.error_dialog.is_none());
     }
 }

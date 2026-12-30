@@ -4,6 +4,7 @@
 pub mod cache;
 pub mod jobs;
 pub mod ocr;
+pub mod region;
 pub mod selection;
 pub mod text_layer;
 pub mod thumbnails;

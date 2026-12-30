@@ -12,9 +12,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
 use std::thread;
 
-use page2bit_core::page_set::{probe_source, write_pdf, SavePlan, SourceInfo, SourceKind};
+use page2bit_core::page_set::{probe_source, write_pdf, PageSet, SavePlan, SourceInfo, SourceKind};
 use page2bit_core::pdf_view::{
-    page_text, render_image_page, render_pdf_page, PageText, RenderedPage,
+    export_page_images, page_text, render_image_page, render_pdf_page, ExportScale,
+    ImageExportFormat, PageText, RenderedPage,
 };
 use pdfium_render::prelude::{PdfDocument, Pdfium};
 
@@ -61,6 +62,15 @@ pub enum WorkerCommand {
         out: PathBuf,
         request_id: u64,
     },
+    ExportPageImages {
+        set: PageSet,
+        indices: Vec<usize>,
+        scale: ExportScale,
+        format: ImageExportFormat,
+        out_dir: PathBuf,
+        pattern: String,
+        request_id: u64,
+    },
     CloseSource {
         path: PathBuf,
     },
@@ -98,6 +108,10 @@ pub enum WorkerEvent {
         request_id: u64,
         out: PathBuf,
         result: Result<(), String>,
+    },
+    ImagesExported {
+        request_id: u64,
+        result: Result<Vec<PathBuf>, String>,
     },
 }
 
@@ -377,6 +391,21 @@ fn handle_command(state: &mut WorkerState, command: WorkerCommand, events: &Send
                 result,
             }
         }
+        WorkerCommand::ExportPageImages {
+            set,
+            indices,
+            scale,
+            format,
+            out_dir,
+            pattern,
+            request_id,
+        } => {
+            let result = guarded(|| {
+                export_page_images(&set, &indices, scale, format, &out_dir, &pattern)
+                    .map_err(|err| err.message)
+            });
+            WorkerEvent::ImagesExported { request_id, result }
+        }
         WorkerCommand::CloseSource { path } => {
             state.documents.remove(&path);
             state.sources.remove(&path);
@@ -431,6 +460,10 @@ fn panic_fallback(command: &WorkerCommand) -> Option<WorkerEvent> {
         } => Some(WorkerEvent::PdfWritten {
             request_id: *request_id,
             out: out.clone(),
+            result: Err(message()),
+        }),
+        WorkerCommand::ExportPageImages { request_id, .. } => Some(WorkerEvent::ImagesExported {
+            request_id: *request_id,
             result: Err(message()),
         }),
         WorkerCommand::CloseSource { .. } => None,
