@@ -789,6 +789,19 @@ impl Page2BitApp {
                 if !run.active || run.in_flight.is_some() {
                     return;
                 }
+                let query_edited =
+                    tab.search_edit_at.is_some() || tab.search.query.trim() != run.query;
+                if query_edited {
+                    // The user changed the query while this run was scanning:
+                    // drop its results without touching the edited query or
+                    // navigating. The debounce starts a fresh run for the new
+                    // query.
+                    run.active = false;
+                    run.cancelled = true;
+                    run.in_flight = None;
+                    run.collected.clear();
+                    return;
+                }
                 if run.next_page >= run.total_pages {
                     let query = run.query.clone();
                     let matches = std::mem::take(&mut run.collected);
@@ -3677,7 +3690,7 @@ fn render_search_bar(ui: &mut Ui, tab: &mut DocumentTab, actions: &mut Vec<Searc
             response.request_focus();
         }
         if response.changed() {
-            tab.search_edit_at = Some(Instant::now());
+            search_query_changed(tab);
         }
         let (enter, escape, shift) = ui.input(|i| {
             (
@@ -3763,6 +3776,18 @@ fn render_search_bar(ui: &mut Ui, tab: &mut DocumentTab, actions: &mut Vec<Searc
         }
     });
     ui.add_space(2.0);
+}
+
+/// Apply a user edit of the search query: cancel any in-flight scan, drop
+/// stale hits for the previous query and schedule the debounced search. The
+/// query text in `tab.search.query` belongs to the input and is left intact.
+fn search_query_changed(tab: &mut DocumentTab) {
+    if tab.search_run.active {
+        tab.search_run.cancel();
+    }
+    tab.search.matches.clear();
+    tab.search.active = None;
+    tab.search_edit_at = Some(Instant::now());
 }
 
 /// Selected text of `tab` using the cached layer it refers to, if non-empty.
@@ -5309,6 +5334,184 @@ mod tests {
         assert_eq!(app.tabs[0].search.query, "");
         assert!(!app.tabs[0].search_open);
         assert!(app.pending_text_exports.is_empty());
+    }
+
+    /// Synthetic page text with one "alpha" and one "beta" run on a single
+    /// line; their hit bboxes are distinct so stale hits are recognizable.
+    fn search_fixture_text() -> PageText {
+        use page2bit_core::pdf_view::PdfGlyph;
+        let mut glyphs = Vec::new();
+        for (index, ch) in "alpha".chars().enumerate() {
+            let x = 10.0 + index as f64 * 5.0;
+            glyphs.push(PdfGlyph {
+                text: ch.to_string(),
+                bbox: [x, 10.0, x + 5.0, 20.0],
+                line: 0,
+            });
+        }
+        for (index, ch) in "beta".chars().enumerate() {
+            let x = 50.0 + index as f64 * 5.0;
+            glyphs.push(PdfGlyph {
+                text: ch.to_string(),
+                bbox: [x, 10.0, x + 5.0, 20.0],
+                line: 0,
+            });
+        }
+        PageText {
+            text: "alpha beta".to_string(),
+            glyphs,
+        }
+    }
+
+    fn open_image_tab_for_search(ctx: &Context, temp: &tempfile::TempDir) -> Page2BitApp {
+        let png_path = temp.path().join("scan.png");
+        png(&png_path, 64, 48, [30, 90, 200, 255]);
+        let mut app = Page2BitApp::with_paths(vec![png_path]);
+        assert!(
+            pump_until(&mut app, ctx, Duration::from_secs(20), |app| {
+                app.tabs.first().is_some_and(|tab| {
+                    tab.loading_probe.is_none()
+                        && !tab.texts.is_empty()
+                        && app.pending_text.is_empty()
+                })
+            }),
+            "tab did not load: error={:?}",
+            app.error_dialog
+        );
+        app.open_search_active(ctx);
+        app
+    }
+
+    #[test]
+    fn stale_search_completion_does_not_overwrite_query_edited_in_debounce_window() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = open_image_tab_for_search(&ctx, &temp);
+        let old_query = "alpha".to_string();
+        let page_ref = app.tabs[0].session.pages()[0];
+        // Drop the automatically cached (empty) image layer so the search has
+        // to go to the worker and leaves a request in flight.
+        assert!(app.tabs[0].texts.remove_page(page_ref.id) >= 1);
+        app.start_search(old_query.clone(), &ctx);
+        let (request_id, request_page) = {
+            let tab = &app.tabs[0];
+            assert!(tab.search_run.active);
+            assert_eq!(tab.search_run.query, old_query);
+            assert_eq!(tab.search_run.next_page, 1);
+            assert_eq!(tab.search_run.total_pages, 1);
+            let request_id = tab
+                .search_run
+                .in_flight
+                .expect("search request should be in flight");
+            let page = worker_page_for(&tab.session, &tab.view, 0).unwrap();
+            (request_id, page)
+        };
+
+        // The user types a new query inside the 300 ms debounce window,
+        // before the in-flight extraction response has been handled.
+        app.tabs[0].search.query = "beta".to_string();
+        search_query_changed(&mut app.tabs[0]);
+        assert_eq!(app.tabs[0].search.query, "beta");
+        assert!(!app.tabs[0].search_run.active);
+        assert!(app.tabs[0].search_run.cancelled);
+        assert!(app.tabs[0].search.matches.is_empty());
+        assert_eq!(app.tabs[0].search.active, None);
+        assert!(app.tabs[0].search_edit_at.is_some());
+
+        // The stale extraction result for the old query arrives.
+        app.tabs[0].page_goto = None;
+        app.tabs[0].scroll_to_y = None;
+        app.on_text_extracted(request_id, request_page, Ok(search_fixture_text()));
+
+        // The edited query survives, stale hits are neither applied nor
+        // navigated to, and the debounce timer is still pending.
+        assert_eq!(app.tabs[0].search.query, "beta");
+        assert_eq!(app.tabs[0].search_run.query, "alpha");
+        assert!(!app.tabs[0].search_run.active);
+        assert!(app.tabs[0].search.matches.is_empty());
+        assert_eq!(app.tabs[0].search.active, None);
+        assert_eq!(app.tabs[0].page_goto, None);
+        assert_eq!(app.tabs[0].scroll_to_y, None);
+        assert!(app.tabs[0].search_edit_at.is_some());
+        assert!(app.error_dialog.is_none());
+
+        // The worker's real response for the same request id is dropped
+        // because the pending entry is already gone.
+        frame(&mut app, &ctx);
+        assert_eq!(app.tabs[0].search.query, "beta");
+        assert!(app.tabs[0].search.matches.is_empty());
+
+        // Once the debounce window elapses, the new query is searched and its
+        // own "beta" hit is applied (not the stale "alpha" hit).
+        app.tabs[0].search_edit_at = Some(Instant::now() - Duration::from_secs(1));
+        app.apply_search_debounce(&ctx);
+        assert_eq!(app.tabs[0].search.query, "beta");
+        assert_eq!(app.tabs[0].search_run.query, "beta");
+        assert!(!app.tabs[0].search_run.active);
+        assert!(!app.tabs[0].search_run.cancelled);
+        assert_eq!(app.tabs[0].search.matches.len(), 1);
+        assert_eq!(app.tabs[0].search.matches[0].page_index, 0);
+        assert_eq!(app.tabs[0].search.matches[0].bbox, [50.0, 10.0, 70.0, 20.0]);
+        assert_eq!(app.tabs[0].search.active, Some(0));
+        assert!(app.error_dialog.is_none());
+    }
+
+    #[test]
+    fn stale_search_completion_is_discarded_even_if_edit_left_run_active() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = open_image_tab_for_search(&ctx, &temp);
+        let old_query = "alpha".to_string();
+        let page_ref = app.tabs[0].session.pages()[0];
+        assert!(app.tabs[0].texts.remove_page(page_ref.id) >= 1);
+        app.start_search(old_query, &ctx);
+        let (request_id, request_page) = {
+            let tab = &app.tabs[0];
+            assert!(tab.search_run.active);
+            let request_id = tab.search_run.in_flight.expect("in-flight search request");
+            let page = worker_page_for(&tab.session, &tab.view, 0).unwrap();
+            (request_id, page)
+        };
+
+        // Simulate an edited query whose edit marker is set while the run was
+        // not cancelled by the change handler; the completion guard in
+        // `advance_search` must still discard the stale run.
+        app.tabs[0].search.query = "beta".to_string();
+        app.tabs[0].search_edit_at = Some(Instant::now());
+        assert!(app.tabs[0].search_run.active);
+        app.tabs[0].page_goto = None;
+        app.tabs[0].scroll_to_y = None;
+        app.on_text_extracted(request_id, request_page, Ok(search_fixture_text()));
+
+        assert_eq!(app.tabs[0].search.query, "beta");
+        assert_eq!(app.tabs[0].search_run.query, "alpha");
+        assert!(!app.tabs[0].search_run.active);
+        assert!(app.tabs[0].search_run.cancelled);
+        assert!(app.tabs[0].search_run.collected.is_empty());
+        assert_eq!(app.tabs[0].search_run.in_flight, None);
+        assert!(app.tabs[0].search.matches.is_empty());
+        assert_eq!(app.tabs[0].search.active, None);
+        assert_eq!(app.tabs[0].page_goto, None);
+        assert_eq!(app.tabs[0].scroll_to_y, None);
+        assert!(app.tabs[0].search_edit_at.is_some());
+        assert!(app.error_dialog.is_none());
+
+        // The debounce still starts the new query's search afterwards.
+        app.tabs[0].search_edit_at = Some(Instant::now() - Duration::from_secs(1));
+        app.apply_search_debounce(&ctx);
+        assert_eq!(app.tabs[0].search_run.query, "beta");
+        assert_eq!(app.tabs[0].search.query, "beta");
+        assert!(!app.tabs[0].search_run.active);
+        assert!(!app.tabs[0].search_run.cancelled);
+        assert_eq!(app.tabs[0].search.matches.len(), 1);
+        assert_eq!(app.tabs[0].search.matches[0].bbox, [50.0, 10.0, 70.0, 20.0]);
+        assert_eq!(app.tabs[0].search.active, Some(0));
     }
 
     #[test]
