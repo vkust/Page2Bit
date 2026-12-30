@@ -387,14 +387,14 @@ powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis <NSIS-3.
 
 | Файл (`dist/page2bit/`) | Размер | SHA-256 |
 |---|---|---|
-| `Page2Bit-0.1.43-windows-x64.zip` | 15 292 698 Б | `fd6344a087658202446fb2662e48e12dcbc95b677e3e6df63b78989c4567b559` |
-| `Page2Bit_0.1.43_x64-setup.exe` | 10 628 148 Б | `c66c87bdb08db4fc6e1d274f1533f933a8c9af74130d1422b0f634f3a9e34d02` |
-| `stage/page2bit.exe` | 36 348 808 Б | `d886a90eebbabf9201790bb05301fdd25dae56002de712949f059be81e55e1ea` |
+| `Page2Bit-0.1.43-windows-x64.zip` | 15 288 907 Б | `c9df04971db499276032040d729439a1dcd1029f1fb14964b2e7834af622b74f` |
+| `Page2Bit_0.1.43_x64-setup.exe` | 10 626 594 Б | `31f02fb3b691495bb1fb32e68d111913955899ca38fc3c925e9047edc70fa2c1` |
+| `stage/page2bit.exe` | 36 341 925 Б | `cea772c6732e4f2722f454a5856c31303fcc28a9203b502d9a30c0b882e5a221` |
 | `stage/pdfium.dll` | 7 380 992 Б | `d42c452a4cf8ca19a87e9c659d4e05035be742c21696ac13431cf73ac1bbf14b` |
 | `stage/LICENSE` | 1 099 Б | `97084bcf72912f319d0676f46f3089af3f4b0c12bd000746643c28d0744082e9` |
 | `stage/THIRD_PARTY_LICENSES.txt` | 432 236 Б | `6fd22b66b3031f1594f8c5fbb11eb7ae787d3e248cf16a6814929baa806c3e59` |
 
-- Portable zip содержит ровно 4 записи в корне: `LICENSE` 1 099 Б, `page2bit.exe` 36 348 808 Б,
+- Portable zip содержит ровно 4 записи в корне: `LICENSE` 1 099 Б, `page2bit.exe` 36 341 925 Б,
   `pdfium.dll` 7 380 992 Б, `THIRD_PARTY_LICENSES.txt` 432 236 Б.
 - `cargo tree --locked --workspace | Select-String 'tauri|wry|webview2'` — пусто.
 - PE-импорты `stage/page2bit.exe` (`objdump -p … | Select-String 'DLL Name'`, GNU-сборка): 40 записей,
@@ -410,9 +410,9 @@ powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis <NSIS-3.
 **Чистая установка и запуск финальной сборки** (перед установкой `%LOCALAPPDATA%\Page2Bit` отсутствовал,
 старый `%LOCALAPPDATA%\PdfToAll` с UniDoc 0.2.8 не изменялся):
 
-- `Page2Bit_0.1.43_x64-setup.exe /S` → exit 0; установлены `page2bit.exe` (`d886a90e…`), `pdfium.dll`
+- `Page2Bit_0.1.43_x64-setup.exe /S` → exit 0; установлены `page2bit.exe` (`cea772c6…`), `pdfium.dll`
   (`d42c452a…`), `LICENSE` (`97084bcf…`), `THIRD_PARTY_LICENSES.txt` (`6fd22b66…`), `uninstall.exe`
-  53 532 Б (`6774fd90…`); ярлык `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Page2Bit.lnk`; ключ
+  53 547 Б (`4b312c6b…`); ярлык `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Page2Bit.lnk`; ключ
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Page2Bit` (`DisplayVersion=0.1.43`,
   `InstallLocation=C:\Users\vkust\AppData\Local\Page2Bit`); 45 verb'ов контекстного меню для 9 расширений.
 - Запуск `page2bit.exe samples\quarterly-review.pdf` с `PAGE2BIT_TRACE=1`: процесс жив; trace
@@ -435,15 +435,40 @@ powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis <NSIS-3.
 Legacy `%LOCALAPPDATA%\PdfToAll\unidoc` не изменён (0 отличий SHA-256 по 19 файлам); новых WebView2-процессов
 не осталось. Временные каталоги конвертации удалены.
 
-**Итоговые проверки (31.12.2026):** `cargo fmt --all -- --check`, `cargo clippy --locked --workspace
---all-targets -- -D warnings` — чисто; `cargo test --locked --workspace` — **235 passed** (как и до
-удаления оболочки; изменён только CORS-тест `api_end_to_end`); Python `pytest -q` — **231 passed,
-5 skipped** (236 collected; удалено 11 старых JS-UI/UI-wiring тестов); `ruff check src tests packaging`
-чистый; `packaging/version.py --check --tag 0.1.43` → `version ok: 0.1.43`.
+**Итоговые проверки (31.12.2026, после финальной фикс-волны `3ee73ab`):** `cargo fmt --all -- --check`,
+`cargo clippy --locked --workspace --all-targets -- -D warnings` — чисто; `cargo test --locked --workspace -j 1`
+— **244 passed** (флейк `api_end_to_end` при `-j 4` — старый снимок temp-каталогов параллельных test-бинарников,
+изолированно и с `-j 1` проходит); Python `pytest -q` — **233 passed, 5 skipped** (238 collected);
+`ruff check src tests packaging` чистый; `packaging/version.py --check --tag 0.1.43` → `version ok: 0.1.43`;
+`tests/test_page2bit_packaging.py` — 8 passed.
 
-**Не выполнялось в Task 13:** интерактивные GUI-сценарии из списка Task 12 (кнопки, загрузка UniDoc-пака
-из UI, OCR-диалоги, сохранение/ошибки, контекстное меню кликом в Explorer, прокрутка) — они остаются
-ручными; Task 13 добавил только headless-проверки сборки/установки/запуска/удаления без WebView2.
+**Финальная фикс-волна по итогам whole-branch ревью (`3ee73ab`):** исправлены потеря несохранённых правок
+в других referencing-вкладках при сохранении поверх исходника (dirty-вкладки не перезагружаются молча,
+выводится предупреждение), потеря OCR-кэша при сохранении поверх исходника (перенос OCR по позициям
+страниц, undo-история сбрасывается), отмена/ожидание фоновых OCR/конвертации/установки при закрытии
+приложения с очисткой temp-каталогов, миграция legacy UniDoc-пака для CLI/совместимых бинарников, а также
+error-модалка поверх остальных диалогов, резервирование целевых путей для очереди `--convert-to`,
+проверка `ExecWait`/удаление `%LOCALAPPDATA%\Page2Bit` в NSIS при кастомном `$INSTDIR`, запрет
+дублирующихся путей экспорта, корректный case-folding греческой сигмы, восстановленный pure-DOCX тест и
+`settings.json` задокументирован как ограничение v1. Установщик пересобран (хэши в таблице выше),
+проверены default и custom-install `/S` установка/удаление; legacy `%LOCALAPPDATA%\PdfToAll` не изменён;
+`%LOCALAPPDATA%\Page2Bit` после проверок удалён.
+
+**Дополнительная визуальная проверка (headless-скриншоты, 31.12.2026):** установлен финальный
+`Page2Bit_0.1.43_x64-setup.exe`; через запуск/IPC подтверждены: окно `Page2Bit` с русскими подписями,
+вкладками и статус-строкой; рендер `quarterly-review.pdf` (3 стр.), скана `plan.pdf` (6 стр., 166% fit-width,
+миниатюры) и изображения `docs/desktop.png` (1 стр.); `--convert-to md` для запущенного GUI — модальное окно
+«Конвертация в Markdown» с «Готово: <путь>` и кнопками «Открыть файл/Показать в папке/Закрыть», файл `.md`
+создан; при `PAGE2BIT_UNIDOC_DIR=<пустой>` — баннер «UniDoc 0.2.8 не установлен…» и явный диалог установки
+«Для конвертации/распознавания нужен UniDoc 0.2.8 (~43 МБ)… Установить/Отмена» (без автозагрузки); штатное
+закрытие окна завершает процесс и удаляет `instance.json`; `uninstall.exe /S` удаляет каталог и ключи.
+Скриншоты: `%TEMP%\opencode\ui-accept\*.png`. Физические клики/перетаскивания (рамка, выделение текста,
+контекстное меню Explorer, печать, ручной запуск установки пака кнопкой) по-прежнему не выполнялись:
+egui не отдаёт дочерние элементы в accessibility-дерево, а headless-ввод по координатам окна отклоняется.
+
+**Не выполнялось в Task 13/фикс-волне:** интерактивные GUI-сценарии из списка Task 12 (кнопки, загрузка
+UniDoc-пака из UI, OCR-диалоги, сохранение/ошибки, контекстное меню кликом в Explorer, прокрутка) — они
+остаются ручными.
 
 ## Проверка
 

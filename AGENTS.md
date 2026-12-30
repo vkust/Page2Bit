@@ -57,13 +57,19 @@ PdfToAll. Читай целиком перед первой правкой: зд
     установщике, `version.py`, release.yml, `Cargo.lock`, README и наличии guard в CI); обновлены
     `README.md`/`README.en.md`, `AGENTS.md`, `docs/rust_port.md`, `docs/footprint.md`, `docs/licensing.md`,
     `docs/page2bit.md`, `packaging/WINDOWS-README.txt`.
-- **Приёмка Task 13 (Windows 11, 31.12.2026):** финальная пересборка
+- **Приёмка Task 13 (Windows 11, 31.12.2026; финальный HEAD `3ee73ab` после фикс-волны whole-branch ревью):**
+  пересборка
   `powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"`
-  (GNU, `CARGO_TARGET_DIR=%TEMP%\opencode\p2b-target`) → `Page2Bit-0.1.43-windows-x64.zip` **15 292 698 Б**
-  SHA-256 `fd6344a087658202446fb2662e48e12dcbc95b677e3e6df63b78989c4567b559` (ровно 4 файла: `page2bit.exe`
-  36 348 808 Б `d886a90e…`, `pdfium.dll` 7 380 992 Б `d42c452a…`, `LICENSE` 1 099 Б,
-  `THIRD_PARTY_LICENSES.txt` 432 236 Б), `Page2Bit_0.1.43_x64-setup.exe` **10 628 148 Б** SHA-256
-  `c66c87bdb08db4fc6e1d274f1533f933a8c9af74130d1422b0f634f3a9e34d02`.
+  (GNU, `CARGO_TARGET_DIR=%TEMP%\opencode\p2b-target`) → `Page2Bit-0.1.43-windows-x64.zip` **15 288 907 Б**
+  SHA-256 `c9df04971db499276032040d729439a1dcd1029f1fb14964b2e7834af622b74f` (ровно 4 файла: `page2bit.exe`
+  36 341 925 Б `cea772c6…`, `pdfium.dll` 7 380 992 Б `d42c452a…`, `LICENSE` 1 099 Б,
+  `THIRD_PARTY_LICENSES.txt` 432 236 Б), `Page2Bit_0.1.43_x64-setup.exe` **10 626 594 Б** SHA-256
+  `31f02fb3b691495bb1fb32e68d111913955899ca38fc3c925e9047edc70fa2c1` (сборка до фикс-волны:
+  `fd6344a0…`/`c66c87bd…`). Фикс-волна `3ee73ab`: dirty referencing-вкладки не перезагружаются молча,
+  OCR переносится по позициям при save-over-source, закрытие отменяет/ждёт фоновые задачи и чистит temp,
+  миграция legacy UniDoc работает в CLI/совместимых бинарниках, error-модалка поверх остальных,
+  резервирование целей `--convert-to`, проверка `ExecWait`/удаление `%LOCALAPPDATA%\Page2Bit` в NSIS,
+  запрет дублей путей экспорта, `settings.json` — ограничение v1.
   `cargo tree --locked --workspace | Select-String 'tauri|wry|webview2'` — пусто; PE-импорты
   `page2bit.exe` (`objdump -p`, 40 DLL) — только системные DLL, без `WebView2Loader.dll`;
   `git grep -n -i -E 'tauri|webview2|wry'` (кроме docs/tests/README/AGENTS/Cargo.lock/ci.yml) — только
@@ -79,11 +85,14 @@ PdfToAll. Читай целиком перед первой правкой: зд
   (`quarterly-review.md` 2 868 Б). `%LOCALAPPDATA%\Page2Bit\uninstall.exe /S` → exit 0: каталог, ярлык, ключи
   `Uninstall\Page2Bit`/`Software\Page2Bit` и все 45 verb'ов удалены, процессов `page2bit` нет, legacy
   `%LOCALAPPDATA%\PdfToAll` не тронут. Тесты: `cargo fmt --all -- --check`, `cargo clippy --locked
-  --workspace --all-targets -- -D warnings` чисто; `cargo test --locked --workspace` — **235 passed**;
-  Python `pytest -q` — **231 passed, 5 skipped** (236 collected; удалено 11 старых JS-UI тестов);
+  --workspace --all-targets -- -D warnings` чисто; `cargo test --locked --workspace -j 1` — **244 passed**
+  (флейк `api_end_to_end` при `-j 4` — старый снимок temp-каталогов; изолированно проходит);
+  Python `pytest -q` — **233 passed, 5 skipped** (238 collected; удалено 11 старых JS-UI тестов);
   `ruff check src tests packaging` чисто; `python packaging/version.py --check --tag 0.1.43` → `version ok:
-  0.1.43`; `tests/test_page2bit_packaging.py` — 7 passed. Интерактивные GUI-сценарии Task 12 (кнопки,
-  установка пака из UI, OCR-диалоги, сохранение и т.п.) остаются ручными и не перепроверялись.
+  0.1.43`; `tests/test_page2bit_packaging.py` — 8 passed. Интерактивные GUI-сценарии Task 12 (кнопки,
+  установка пака из UI, OCR-диалоги, сохранение и т.п.) остаются ручными и не перепроверялись;
+  headless-скриншотами дополнительно подтверждены рендер `quarterly-review.pdf`/`plan.pdf`/`desktop.png`,
+  модалка `--convert-to md`, баннер и явный диалог установки UniDoc (см. `docs/page2bit.md`).
 - **Команды (актуальные, без `desktop/`):**
   ```powershell
   $env:Path = "$env:USERPROFILE\.cargo\bin;<mingw64>\bin;$env:Path"   # GNU-тулчейн + WinLibs

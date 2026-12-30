@@ -77,12 +77,19 @@ workspace: `page2bit-render`, `page2bit-core`, `page2bit-api`, `page2bit-cli`,
   webview2/tauri; `version.py` без desktop/tauri; `release.yml` без tauri/desktop-installers и с job
   `page2bit`/`build-page2bit.ps1`; `Cargo.lock` без пакетов `tauri*`/`wry`/`webview2*`; README/README.en
   описывают Page2Bit и не содержат старых инструкций; guard в `ci.yml`.
-- Пересборка/приёмка Windows (31.12.2026, GNU, NSIS 3.13, `CARGO_TARGET_DIR=%TEMP%\opencode\p2b-target`):
-  `packaging/build-page2bit.ps1 -Version 0.1.43` → `Page2Bit-0.1.43-windows-x64.zip` 15 292 698 Б SHA-256
-  `fd6344a087658202446fb2662e48e12dcbc95b677e3e6df63b78989c4567b559` (ровно 4 файла: `page2bit.exe`
-  36 348 808 Б `d886a90e…`, `pdfium.dll` 7 380 992 Б `d42c452a…`, `LICENSE`, `THIRD_PARTY_LICENSES.txt`),
-  `Page2Bit_0.1.43_x64-setup.exe` 10 628 148 Б SHA-256
-  `c66c87bdb08db4fc6e1d274f1533f933a8c9af74130d1422b0f634f3a9e34d02`.
+- Пересборка/приёмка Windows (31.12.2026, GNU, NSIS 3.13, `CARGO_TARGET_DIR=%TEMP%\opencode\p2b-target`,
+  финальный HEAD `3ee73ab` после фикс-волны whole-branch ревью):
+  `packaging/build-page2bit.ps1 -Version 0.1.43` → `Page2Bit-0.1.43-windows-x64.zip` 15 288 907 Б SHA-256
+  `c9df04971db499276032040d729439a1dcd1029f1fb14964b2e7834af622b74f` (ровно 4 файла: `page2bit.exe`
+  36 341 925 Б `cea772c6…`, `pdfium.dll` 7 380 992 Б `d42c452a…`, `LICENSE`, `THIRD_PARTY_LICENSES.txt`),
+  `Page2Bit_0.1.43_x64-setup.exe` 10 626 594 Б SHA-256
+  `31f02fb3b691495bb1fb32e68d111913955899ca38fc3c925e9047edc70fa2c1`. Предыдущие размеры/хэши
+  (`fd6344a0…`/`c66c87bd…`) относятся к сборке до фикс-волны. Фикс-волна: dirty referencing-вкладки
+  не перезагружаются молча (предупреждение), OCR переносится по позициям при save-over-source, закрытие
+  отменяет/ждёт фоновые задачи и чистит temp, миграция legacy UniDoc работает и в CLI/совместимых
+  бинарниках, error-модалка рисуется последней, цели `--convert-to` резервируются, NSIS проверяет
+  `ExecWait` и удаляет `%LOCALAPPDATA%\Page2Bit` при кастомном `$INSTDIR`, дубли путей экспорта
+  отклоняются, `settings.json` — задокументированное ограничение v1.
 - Нет WebView2/Tauri в поставке: `cargo tree --locked --workspace | Select-String 'tauri|wry|webview2'`
   пусто; PE-импорты `page2bit.exe` (`objdump -p`, 40 DLL) — только системные DLL (KERNEL32/USER32/GDI32/
   SHELL32/ole32/ws2_32/OPENGL32/dwmapi/…), без `WebView2Loader.dll`; `git grep -n -i -E 'tauri|webview2|wry'`
@@ -102,14 +109,16 @@ workspace: `page2bit-render`, `page2bit-core`, `page2bit-api`, `page2bit-cli`,
   `Uninstall\Page2Bit`/`Software\Page2Bit` и все 45 verb'ов удалены, процессов `page2bit` нет, legacy
   `%LOCALAPPDATA%\PdfToAll` не тронут (0 отличий).
 - Тесты: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` —
-  чисто; `cargo test --locked --workspace` — **235 passed** (до удаления оболочки тоже 235: изменился только
-  CORS-тест `api_end_to_end`); Python `pytest -q` — **231 passed, 5 skipped** (236 collected; удалено 11
-  старых JS-UI тестов: 3 `test_ui_single_engine`, 3 `test_preview_modes`, 1 `test_unidoc_engine`, 1
-  `test_unidoc_pack`, 3 UI-wiring в `test_formatting_detection`/`test_image_input`/`test_markdown`);
+  чисто; `cargo test --locked --workspace -j 1` — **244 passed** (флейк `api_end_to_end` при `-j 4` —
+  старый снимок temp-каталогов параллельных test-бинарников; изолированно проходит); Python `pytest -q` —
+  **233 passed, 5 skipped** (238 collected; удалено 11 старых JS-UI/UI-wiring тестов);
   `ruff` чистый; `python packaging/version.py --check --tag 0.1.43` → `version ok: 0.1.43`;
-  `tests/test_page2bit_packaging.py` — 7 passed.
+  `tests/test_page2bit_packaging.py` — 8 passed.
 - Интерактивные GUI-сценарии Task 12 (кнопки, установка пака из UI, OCR-диалоги, сохранение и т.п.) остаются
-  ручными и в Task 13 не выполнялись.
+  ручными и не выполнялись. Headless-скриншотами дополнительно подтверждены окно/вкладки/миниатюры,
+  рендер `plan.pdf` и `desktop.png`, модалка результата `--convert-to md` через IPC, баннер и явный
+  диалог установки UniDoc при пустом `PAGE2BIT_UNIDOC_DIR`, штатное закрытие и очистка `instance.json`
+  (см. `docs/page2bit.md`).
 
 **Исторические разделы ниже** (Tasks 1–11, старые отчёты про Tauri/WebView2/`desktop/` и JS-фронтенд)
 описывают уже удалённую оболочку и оставлены только как история.
