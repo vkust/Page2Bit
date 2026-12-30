@@ -33,6 +33,7 @@ fn shell_root(ext: &str) -> String {
     format!("Software\\Classes\\SystemFileAssociations\\.{ext}\\shell")
 }
 
+#[cfg(windows)]
 fn verb_names() -> Vec<String> {
     let mut verbs = Vec::with_capacity(1 + CONVERT_FORMATS.len());
     verbs.push("Page2Bit.Open".to_string());
