@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use page2bit_core::page_set::{PageId, PageSet, SourceInfo, SourceKind};
 use page2bit_viewer::cache::{CacheKey, LruTextureCache, TextCacheKey, TextLayerCache};
+use page2bit_viewer::ocr::OcrHit;
 use page2bit_viewer::selection::PageSelection;
 use page2bit_viewer::text_layer::{SearchHit, SearchState, TextSelection};
 use page2bit_viewer::thumbnails::THUMBNAIL_CACHE_BUDGET_BYTES;
@@ -185,6 +186,12 @@ pub struct DocumentTab {
     pub search_focus_requested: bool,
     /// Timestamp of the last search input edit awaiting the debounce delay.
     pub search_edit_at: Option<Instant>,
+    /// Whether the right «Текст» OCR panel is open for this tab.
+    pub text_panel_open: bool,
+    /// Query of the text panel's OCR search field.
+    pub ocr_query: String,
+    /// OCR hits for the global search on recognized pages without PDFium text.
+    pub ocr_search_hits: Vec<OcrHit>,
 }
 
 impl DocumentTab {
@@ -219,6 +226,9 @@ impl DocumentTab {
             search_run: SearchRun::default(),
             search_focus_requested: false,
             search_edit_at: None,
+            text_panel_open: false,
+            ocr_query: String::new(),
+            ocr_search_hits: Vec::new(),
         }
     }
 
@@ -230,6 +240,7 @@ impl DocumentTab {
         self.search_run = SearchRun::default();
         self.search.clear();
         self.search_edit_at = None;
+        self.ocr_search_hits.clear();
         if close_search {
             self.search_open = false;
             self.search_focus_requested = false;

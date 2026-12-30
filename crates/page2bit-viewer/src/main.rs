@@ -2,6 +2,7 @@
 //! dispatch (`page2bit convert|info|engines|serve|integrate|parse|...`).
 
 mod app;
+mod ocr_panel;
 mod tab;
 
 use std::path::PathBuf;

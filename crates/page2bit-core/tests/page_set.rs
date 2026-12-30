@@ -2,13 +2,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use image::RgbImage;
 use page2bit_core::error::ErrorKind;
 use page2bit_core::page_set::{
-    materialize_pdf, probe_source, save_pdf, save_plan, write_pdf, PageSet, SavePage, SavePlan,
-    SourceId, SourceInfo, SourceKind,
+    materialize_pdf, page_plain_text, probe_source, save_pdf, save_plan, write_pdf, PageId,
+    PageSet, SavePage, SavePlan, SourceId, SourceInfo, SourceKind,
 };
+use page2bit_render::model::{Block, Page, Table, TableCell, TextLine, TextRun};
 
 fn sample_pdf() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/quarterly-review.pdf")
@@ -702,5 +704,236 @@ fn failed_write_pdf_keeps_existing_target_and_leaves_no_temp_files() {
         entries,
         vec!["target.pdf".to_string()],
         "leftover temp files: {entries:?}"
+    );
+}
+
+fn ocr_page(marker: &str) -> Arc<Page> {
+    Arc::new(Page {
+        number: 1,
+        width: 200.0,
+        height: 300.0,
+        blocks: vec![Block {
+            kind: "text".to_string(),
+            text: marker.to_string(),
+            ..Block::default()
+        }],
+        ..Page::default()
+    })
+}
+
+#[test]
+fn ocr_results_survive_undo_duplicate_move_delete_and_extract() {
+    let (mut set, source) = basic_set();
+    set.insert_source(source, None, None).unwrap();
+    set.mark_clean();
+    let ids: Vec<PageId> = set.pages().iter().map(|page| page.id).collect();
+    let page_a = ocr_page("OCR alpha");
+
+    set.set_ocr(ids[0], page_a.clone());
+    assert!(!set.dirty(), "setting OCR must not mark the session dirty");
+    assert!(Arc::ptr_eq(set.ocr_page(ids[0]).unwrap(), &page_a));
+    assert!(Arc::ptr_eq(set.ocr_for_page_index(0).unwrap(), &page_a));
+    assert!(set.ocr_for_page_index(1).is_none());
+    assert!(set.ocr_page(PageId(999_999)).is_none());
+
+    assert!(set.undo());
+    assert!(set.ocr_page(ids[0]).is_none());
+    assert!(!set.dirty());
+    assert!(set.redo());
+    assert!(Arc::ptr_eq(set.ocr_page(ids[0]).unwrap(), &page_a));
+    assert!(!set.dirty());
+
+    // Unknown page ids are a no-op and do not push an undo snapshot.
+    let mut fresh = PageSet::new();
+    let fresh_source = fresh.add_source(synthetic_source("one.pdf", &[[100.0, 100.0]], &[0]));
+    fresh.insert_source(fresh_source, None, None).unwrap();
+    fresh.mark_clean();
+    fresh.set_ocr(PageId(4242), ocr_page("ghost"));
+    assert!(fresh.ocr_page(PageId(4242)).is_none());
+    assert!(fresh.undo());
+    assert_eq!(
+        fresh.page_count(),
+        0,
+        "unknown set_ocr must not have pushed a snapshot"
+    );
+
+    // Duplicate copies the same Arc to the new PageId.
+    set.duplicate(&[0]).unwrap();
+    assert_eq!(set.page_count(), 4);
+    let duplicated: Vec<PageId> = set.pages().iter().map(|page| page.id).collect();
+    let dup_id = duplicated[1];
+    assert_ne!(dup_id, ids[0]);
+    assert!(Arc::ptr_eq(set.ocr_page(dup_id).unwrap(), &page_a));
+    assert!(Arc::ptr_eq(
+        set.ocr_for_page_index(0).unwrap(),
+        set.ocr_for_page_index(1).unwrap()
+    ));
+
+    // Move keeps OCR attached to the same PageId at its new index.
+    set.move_page(0, 2).unwrap();
+    assert_eq!(set.pages()[0].id, dup_id);
+    assert_eq!(set.pages()[2].id, ids[0]);
+    assert!(Arc::ptr_eq(set.ocr_for_page_index(2).unwrap(), &page_a));
+    assert!(Arc::ptr_eq(set.ocr_for_page_index(0).unwrap(), &page_a));
+    assert!(set.ocr_for_page_index(1).is_none());
+
+    // Delete drops the OCR entry; undo restores it.
+    set.delete(&[2]).unwrap();
+    assert!(set.ocr_page(ids[0]).is_none());
+    assert!(set.ocr_page(dup_id).is_some());
+    assert!(set.undo());
+    assert!(Arc::ptr_eq(set.ocr_page(ids[0]).unwrap(), &page_a));
+
+    // Extract carries OCR only for the extracted pages.
+    let extracted_index = set
+        .pages()
+        .iter()
+        .position(|page| page.id == ids[0])
+        .unwrap();
+    let subset = set.extract(&[extracted_index]).unwrap();
+    assert!(Arc::ptr_eq(subset.ocr_for_page_index(0).unwrap(), &page_a));
+    assert!(subset.ocr_page(dup_id).is_none());
+    assert_eq!(subset.ocr_document(&[0]).unwrap().pages.len(), 1);
+}
+
+#[test]
+fn ocr_document_builds_ordered_document_only_when_all_pages_have_ocr() {
+    let (mut set, source) = basic_set();
+    set.insert_source(source, None, None).unwrap();
+    let ids: Vec<PageId> = set.pages().iter().map(|page| page.id).collect();
+    let first = ocr_page("first page");
+    let third = ocr_page("third page");
+    set.set_ocr(ids[0], first.clone());
+    set.set_ocr(ids[2], third.clone());
+
+    assert!(set.ocr_document(&[]).is_none());
+    assert!(set.ocr_document(&[0, 1]).is_none());
+    assert!(set.ocr_document(&[0, 3]).is_none());
+    assert!(set.ocr_document(&[0, usize::MAX]).is_none());
+
+    let document = set.ocr_document(&[2, 0]).expect("all pages have OCR");
+    assert_eq!(document.engine, "unidoc");
+    assert!(document.source.is_empty());
+    assert!(document.title.is_empty());
+    assert!(!document.scanned);
+    assert_eq!(document.pages.len(), 2);
+    assert_eq!(document.pages[0], *third);
+    assert_eq!(document.pages[1], *first);
+}
+
+#[test]
+fn saving_pdf_ignores_the_ocr_cache() {
+    if !pdfium_ready() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let sample = sample_pdf();
+    let original_text = pdf_text(&sample);
+    let mut set = PageSet::new();
+    let source = set.add_source(probe_source(&sample).unwrap());
+    set.insert_source(source, None, None).unwrap();
+    let count = set.page_count();
+    let page_id = set.pages()[0].id;
+    set.set_ocr(page_id, ocr_page("OCR-ONLY-MARKER-123"));
+
+    let out = tmp.path().join("with-ocr.pdf");
+    save_pdf(&set, None, &out).unwrap();
+    let reopened_text = pdf_text(&out);
+    assert!(
+        !reopened_text.contains("OCR-ONLY-MARKER-123"),
+        "OCR text must not be embedded into the saved PDF"
+    );
+    assert_eq!(probe_source(&out).unwrap().page_count, count);
+    let first_line = original_text.lines().next().unwrap_or_default();
+    let first_word = first_line.split_whitespace().next().unwrap_or_default();
+    assert!(
+        reopened_text.contains(first_word),
+        "saved PDF lost original text"
+    );
+}
+
+#[test]
+fn page_plain_text_joins_blocks_lines_and_table_cells() {
+    let page = Page {
+        blocks: vec![
+            Block {
+                kind: "text".to_string(),
+                lines: vec![
+                    TextLine {
+                        text: "ignored when runs exist".to_string(),
+                        runs: vec![
+                            TextRun {
+                                text: "Hello ".to_string(),
+                                ..TextRun::default()
+                            },
+                            TextRun {
+                                text: "world".to_string(),
+                                ..TextRun::default()
+                            },
+                        ],
+                        ..TextLine::default()
+                    },
+                    TextLine {
+                        text: "second line".to_string(),
+                        ..TextLine::default()
+                    },
+                ],
+                ..Block::default()
+            },
+            Block {
+                kind: "text".to_string(),
+                text: "Plain\ntext".to_string(),
+                ..Block::default()
+            },
+            Block {
+                kind: "table".to_string(),
+                table: Some(Table {
+                    rows: vec![vec!["fallback".to_string(), "row".to_string()]],
+                    cells: vec![
+                        vec![
+                            Some(TableCell {
+                                text: "A1".to_string(),
+                                ..TableCell::default()
+                            }),
+                            Some(TableCell {
+                                text: "B1".to_string(),
+                                ..TableCell::default()
+                            }),
+                        ],
+                        vec![
+                            Some(TableCell {
+                                text: "A2".to_string(),
+                                ..TableCell::default()
+                            }),
+                            None,
+                            Some(TableCell {
+                                text: "  ".to_string(),
+                                ..TableCell::default()
+                            }),
+                        ],
+                    ],
+                    ..Table::default()
+                }),
+                ..Block::default()
+            },
+            Block {
+                kind: "table".to_string(),
+                table: Some(Table {
+                    rows: vec![vec!["Row".to_string(), String::new(), "Two".to_string()]],
+                    ..Table::default()
+                }),
+                ..Block::default()
+            },
+        ],
+        furniture: vec![Block {
+            kind: "footer".to_string(),
+            text: "Page footer".to_string(),
+            ..Block::default()
+        }],
+        ..Page::default()
+    };
+    assert_eq!(
+        page_plain_text(&page),
+        "Hello world\nsecond line\nPlain\ntext\nA1\tB1\nA2\nRow\tTwo"
     );
 }

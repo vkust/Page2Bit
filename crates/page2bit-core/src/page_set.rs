@@ -4,7 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use page2bit_render::model::{Block, Document, Page};
 use pdfium_render::prelude::{PdfDocument, PdfPageRenderRotation, Pdfium};
 
 use crate::error::{PdftoallError, Result};
@@ -47,11 +49,12 @@ pub struct PageRef {
     pub rotation: i32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Snapshot {
     pages: Vec<PageRef>,
     next_page_id: u64,
     dirty: bool,
+    ocr: HashMap<PageId, Arc<Page>>,
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +66,9 @@ pub struct PageSet {
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
     dirty: bool,
+    /// Per-`PageId` OCR results. Included in undo snapshots and never written
+    /// into saved PDFs.
+    ocr: HashMap<PageId, Arc<Page>>,
 }
 
 impl Default for PageSet {
@@ -75,6 +81,7 @@ impl Default for PageSet {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             dirty: false,
+            ocr: HashMap::new(),
         }
     }
 }
@@ -122,6 +129,48 @@ impl PageSet {
 
     pub fn page_count(&self) -> usize {
         self.pages.len()
+    }
+
+    /// Attach OCR output to an existing session page. Undoable but not a PDF
+    /// edit, so the dirty flag is left untouched; unknown ids are ignored.
+    pub fn set_ocr(&mut self, page_id: PageId, page: Arc<Page>) {
+        if !self.pages.iter().any(|page_ref| page_ref.id == page_id) {
+            return;
+        }
+        self.push_undo_snapshot();
+        self.ocr.insert(page_id, page);
+        self.redo_stack.clear();
+    }
+
+    pub fn ocr_page(&self, page_id: PageId) -> Option<&Arc<Page>> {
+        self.ocr.get(&page_id)
+    }
+
+    pub fn ocr_for_page_index(&self, index: usize) -> Option<&Arc<Page>> {
+        let page_ref = self.pages.get(index)?;
+        self.ocr.get(&page_ref.id)
+    }
+
+    /// Build a `Document` from cached OCR pages in exactly `indices` order.
+    /// Returns `None` when the list is empty, any index is invalid or any
+    /// selected page has no OCR result yet.
+    pub fn ocr_document(&self, indices: &[usize]) -> Option<Document> {
+        if indices.is_empty() {
+            return None;
+        }
+        let mut pages = Vec::with_capacity(indices.len());
+        for &index in indices {
+            let page_ref = self.pages.get(index)?;
+            let page = self.ocr.get(&page_ref.id)?;
+            pages.push((**page).clone());
+        }
+        Some(Document {
+            pages,
+            source: String::new(),
+            engine: "unidoc".to_string(),
+            title: String::new(),
+            scanned: false,
+        })
     }
 
     pub fn page_size_pt(&self, page_index: usize) -> Result<[f64; 2]> {
@@ -214,6 +263,7 @@ impl PageSet {
             return Ok(0);
         }
         let removed: HashSet<usize> = sorted.iter().copied().collect();
+        let removed_ids: Vec<PageId> = sorted.iter().map(|&index| self.pages[index].id).collect();
         self.push_undo_snapshot();
         self.pages = self
             .pages
@@ -222,6 +272,9 @@ impl PageSet {
             .filter(|(index, _)| !removed.contains(index))
             .map(|(_, page)| *page)
             .collect();
+        for page_id in removed_ids {
+            self.ocr.remove(&page_id);
+        }
         self.dirty = true;
         self.redo_stack.clear();
         Ok(sorted.len())
@@ -289,6 +342,7 @@ impl PageSet {
         self.push_undo_snapshot();
         let mut next_id = self.next_page_id;
         let mut new_pages = Vec::with_capacity(self.pages.len() + sorted.len());
+        let mut duplicated_ocr: Vec<(PageId, Arc<Page>)> = Vec::new();
         for (index, page) in self.pages.iter().enumerate() {
             new_pages.push(*page);
             if selected.contains(&index) {
@@ -298,9 +352,15 @@ impl PageSet {
                     index: page.index,
                     rotation: page.rotation,
                 };
+                if let Some(ocr) = self.ocr.get(&page.id) {
+                    duplicated_ocr.push((duplicate.id, Arc::clone(ocr)));
+                }
                 next_id += 1;
                 new_pages.push(duplicate);
             }
+        }
+        for (page_id, ocr) in duplicated_ocr {
+            self.ocr.insert(page_id, ocr);
         }
         self.pages = new_pages;
         self.next_page_id = next_id;
@@ -338,6 +398,12 @@ impl PageSet {
                 .max()
                 .unwrap_or(1),
         );
+        let mut ocr = HashMap::new();
+        for page_ref in &pages {
+            if let Some(page) = self.ocr.get(&page_ref.id) {
+                ocr.insert(page_ref.id, Arc::clone(page));
+            }
+        }
         Ok(PageSet {
             sources,
             pages,
@@ -346,6 +412,7 @@ impl PageSet {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             dirty: false,
+            ocr,
         })
     }
 
@@ -357,6 +424,7 @@ impl PageSet {
         self.pages = previous.pages;
         self.next_page_id = previous.next_page_id;
         self.dirty = previous.dirty;
+        self.ocr = previous.ocr;
         true
     }
 
@@ -368,6 +436,7 @@ impl PageSet {
         self.pages = next.pages;
         self.next_page_id = next.next_page_id;
         self.dirty = next.dirty;
+        self.ocr = next.ocr;
         true
     }
 
@@ -384,6 +453,7 @@ impl PageSet {
             pages: self.pages.clone(),
             next_page_id: self.next_page_id,
             dirty: self.dirty,
+            ocr: self.ocr.clone(),
         }
     }
 
@@ -718,4 +788,78 @@ pub fn save_pdf(set: &PageSet, indices: Option<&[usize]>, out: &Path) -> Result<
 
 pub fn materialize_pdf(set: &PageSet, indices: &[usize], out: &Path) -> Result<()> {
     save_pdf(set, Some(indices), out)
+}
+
+fn collapse_cell_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn push_block_plain_lines(block: &Block, out: &mut Vec<String>) {
+    if let Some(table) = &block.table {
+        let mut added = false;
+        if !table.cells.is_empty() {
+            for row in &table.cells {
+                let cells: Vec<String> = row
+                    .iter()
+                    .filter_map(|cell| cell.as_ref())
+                    .map(|cell| collapse_cell_text(&cell.text))
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                if !cells.is_empty() {
+                    out.push(cells.join("\t"));
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            for row in &table.rows {
+                let cells: Vec<String> = row
+                    .iter()
+                    .map(|cell| collapse_cell_text(cell))
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                if !cells.is_empty() {
+                    out.push(cells.join("\t"));
+                }
+            }
+        }
+        return;
+    }
+    let mut added = false;
+    for line in &block.lines {
+        let mut text = if line.runs.is_empty() {
+            line.text.clone()
+        } else {
+            line.runs
+                .iter()
+                .map(|run| run.text.as_str())
+                .collect::<String>()
+        };
+        if text.trim().is_empty() && !line.text.trim().is_empty() {
+            text = line.text.clone();
+        }
+        let text = text.trim_end();
+        if !text.trim().is_empty() {
+            out.push(text.to_string());
+            added = true;
+        }
+    }
+    if !added {
+        for line in block.text.lines() {
+            let text = line.trim_end();
+            if !text.trim().is_empty() {
+                out.push(text.to_string());
+            }
+        }
+    }
+}
+
+/// Plain text of one OCR page: text blocks (runs or `text`) and table cells
+/// joined line by line. Furniture and background layers are ignored.
+pub fn page_plain_text(page: &Page) -> String {
+    let mut lines = Vec::new();
+    for block in &page.blocks {
+        push_block_plain_lines(block, &mut lines);
+    }
+    lines.join("\n")
 }

@@ -2038,9 +2038,13 @@ dependencies = [
  "image",
  "page2bit-cli",
  "page2bit-core",
+ "page2bit-platform",
+ "page2bit-render",
  "pdfium-render",
  "rfd",
+ "serde_json",
  "tempfile",
+ "zip",
 ]
 
 [[package]]

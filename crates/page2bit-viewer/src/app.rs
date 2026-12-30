@@ -3,18 +3,33 @@
 //! dialog and worker event handling.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::CreationContext;
 use egui::{
     pos2, Align2, Button, Color32, ColorImage, Context, CursorIcon, DragValue, FontId, Frame, Id,
-    Key, Label, Layout, Modal, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind,
-    TextEdit, ThemePreference, Ui, Vec2, ViewportCommand,
+    Key, Label, Layout, Modal, Pos2, ProgressBar, Rect, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, TextEdit, ThemePreference, Ui, Vec2, ViewportCommand,
 };
 use page2bit_core::page_set::{save_plan, PageId, SavePlan, SourceInfo};
 use page2bit_core::pdf_view::{search_page, PageText, RenderedPage};
+use page2bit_core::unidoc_pack::{
+    install_unidoc_pack, unidoc_status, UnidocStatus, UNIDOC_PACK_VERSION,
+};
+use page2bit_platform::process::{run_with_json_progress, ChildProgress};
+use page2bit_render::model::Document;
 use page2bit_viewer::cache::{CacheKey, TextCacheKey};
+use page2bit_viewer::jobs::{spawn_cached_conversion, ConversionJob, JobState, TargetFormat};
+use page2bit_viewer::ocr::{
+    choose_conversion_source, map_install_progress, map_ocr_pages, search_ocr_text,
+    ConversionSource,
+};
 use page2bit_viewer::selection::moved_index;
 use page2bit_viewer::text_layer::{
     glyph_at, glyph_containing, selection_rects, selection_text, SearchHit, SelectionPoint,
@@ -32,6 +47,7 @@ use page2bit_viewer::worker::{
     rerender_allowed, same_file_path, PdfWorker, WorkerCommand, WorkerEvent, WorkerPage,
 };
 
+use crate::ocr_panel::{render_text_panel, TextPanelAction};
 use crate::tab::{
     base_sizes_and_rotations, file_title, page_scale_q, thumbnail_worker_page, worker_page_for,
     DocumentTab, SearchRun,
@@ -86,6 +102,18 @@ pub struct Page2BitApp {
     close_after_save: HashSet<u64>,
     /// True while a "save all dirty tabs then close the window" flow runs.
     close_window_after_saves: bool,
+    /// Cached UniDoc pack status (refreshed after installs, never downloaded at
+    /// startup).
+    unidoc_status: UnidocStatus,
+    /// Explicit UniDoc install prompt / progress / result modal.
+    install_modal: Option<InstallModal>,
+    /// Conversion jobs (cached OCR and child process), shown in a modal queue.
+    conversion_jobs: Vec<ConversionJob>,
+    next_job_id: u64,
+    /// «Выбранные страницы / Вся страница (текущая)» recognition choice.
+    recognize_choice: Option<RecognizeChoice>,
+    /// Running recognition action (subset PDF + child `parse`).
+    ocr_action: Option<OcrAction>,
     notice: Option<String>,
     error_dialog: Option<String>,
     last_error: Option<String>,
@@ -116,8 +144,78 @@ struct InsertBatch {
 }
 
 enum WriteKind {
-    Save { path: PathBuf },
+    Save {
+        path: PathBuf,
+    },
     Extract,
+    /// Materializing selected pages for recognition into `temp_dir/subset.pdf`.
+    OcrSubset,
+    /// Materializing selected pages for a child-process conversion job.
+    JobSubset {
+        job_id: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingAfterInstall {
+    Recognize {
+        tab_id: u64,
+        page_ids: Vec<PageId>,
+    },
+    Convert {
+        tab_id: u64,
+        page_ids: Vec<PageId>,
+        format: TargetFormat,
+        target: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum InstallPhase {
+    Prompt,
+    Installing { fraction: f64, stage: String },
+    Installed,
+    Failed(String),
+}
+
+struct InstallModal {
+    phase: InstallPhase,
+    updates: Option<Receiver<InstallUpdate>>,
+    pending: Option<PendingAfterInstall>,
+}
+
+enum InstallUpdate {
+    Progress { fraction: f64, stage: String },
+    Finished(Result<UnidocStatus, String>),
+}
+
+#[derive(Clone, Debug)]
+struct RecognizeChoice {
+    tab_id: u64,
+    selected_indices: Vec<usize>,
+    current_index: usize,
+}
+
+enum OcrPhase {
+    Preparing,
+    Running { fraction: f64, stage: String },
+}
+
+struct OcrAction {
+    tab_id: u64,
+    page_ids: Vec<PageId>,
+    label: String,
+    temp_dir: tempfile::TempDir,
+    cancel: Arc<AtomicBool>,
+    phase: OcrPhase,
+    updates: Option<Receiver<OcrUpdate>>,
+}
+
+enum OcrUpdate {
+    Running { fraction: f64, stage: String },
+    Completed(Document),
+    Failed(String),
+    Cancelled,
 }
 
 struct PendingWrite {
@@ -169,6 +267,7 @@ enum SearchBarAction {
     Cancel,
     Close,
     ExportText,
+    GotoOcrHit(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +314,10 @@ enum Action {
     },
     OpenSearch,
     ExportText,
+    ToggleTextPanel,
+    Recognize,
+    RecognizeWholeDocument,
+    Convert(TargetFormat),
 }
 
 #[derive(Clone)]
@@ -226,6 +329,7 @@ struct ToolbarInfo {
     loaded: bool,
     has_selection: bool,
     saving: bool,
+    text_panel_open: bool,
 }
 
 struct TabHeader {
@@ -322,6 +426,12 @@ impl Page2BitApp {
             close_prompt: None,
             close_after_save: HashSet::new(),
             close_window_after_saves: false,
+            unidoc_status: unidoc_status(),
+            install_modal: None,
+            conversion_jobs: Vec::new(),
+            next_job_id: 0,
+            recognize_choice: None,
+            ocr_action: None,
             notice: None,
             error_dialog: None,
             last_error: None,
@@ -397,8 +507,24 @@ impl Page2BitApp {
         self.pending_inserts
             .retain(|_, pending| pending.tab_id != tab_id);
         self.insert_batches.retain(|batch| batch.tab_id != tab_id);
-        self.pending_writes
-            .retain(|_, pending| pending.tab_id != tab_id);
+        // OCR subset and conversion job writes target temp files owned by the
+        // job/action, not the closed tab; keep them so their events still route.
+        self.pending_writes.retain(|_, pending| {
+            pending.tab_id != tab_id
+                || matches!(
+                    &pending.kind,
+                    WriteKind::OcrSubset | WriteKind::JobSubset { .. }
+                )
+        });
+        if self
+            .ocr_action
+            .as_ref()
+            .is_some_and(|action| action.tab_id == tab_id)
+        {
+            if let Some(action) = &self.ocr_action {
+                action.cancel.store(true, Ordering::SeqCst);
+            }
+        }
         self.pending_text
             .retain(|_, pending| pending.tab_id != tab_id);
         self.pending_text_exports
@@ -586,6 +712,16 @@ impl Page2BitApp {
             Action::MovePage { from, to } => self.move_selected_page(from, to),
             Action::OpenSearch => self.open_search_active(ctx),
             Action::ExportText => self.export_text(),
+            Action::ToggleTextPanel => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    if tab.loading_probe.is_none() && tab.session.page_count() > 0 {
+                        tab.text_panel_open = !tab.text_panel_open;
+                    }
+                }
+            }
+            Action::Recognize => self.trigger_recognize(),
+            Action::RecognizeWholeDocument => self.trigger_recognize_whole_document(),
+            Action::Convert(format) => self.trigger_convert(format),
         }
     }
 
@@ -632,6 +768,7 @@ impl Page2BitApp {
             tab.text_selection_key = None;
             tab.search_run = SearchRun::default();
             tab.search.clear();
+            tab.ocr_search_hits.clear();
             tab.search_open = false;
             tab.search_focus_requested = false;
             tab.search_edit_at = None;
@@ -653,6 +790,7 @@ impl Page2BitApp {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.search_run = SearchRun::default();
             tab.search.clear();
+            tab.ocr_search_hits.clear();
             tab.search_open = false;
             tab.search_focus_requested = false;
             tab.search_edit_at = None;
@@ -708,6 +846,7 @@ impl Page2BitApp {
             }
             SearchBarAction::Close => self.close_search_active(ctx),
             SearchBarAction::ExportText => self.export_text(),
+            SearchBarAction::GotoOcrHit(page_index) => self.goto_page(page_index),
         }
     }
 
@@ -722,6 +861,7 @@ impl Page2BitApp {
         tab.search_edit_at = None;
         tab.search.matches.clear();
         tab.search.active = None;
+        tab.ocr_search_hits.clear();
         tab.search.query = query.clone();
         if query.is_empty() {
             tab.search_run = SearchRun::default();
@@ -808,6 +948,7 @@ impl Page2BitApp {
                     run.active = false;
                     run.in_flight = None;
                     tab.search.set_results(query, matches);
+                    update_ocr_search_hits(tab);
                     finished = true;
                 } else {
                     let page_index = run.next_page;
@@ -844,7 +985,24 @@ impl Page2BitApp {
                 }
             }
             if finished {
-                self.navigate_to_tab_search_hit(tab_id);
+                let first_ocr_page = self.tabs.get(index).and_then(|tab| {
+                    if tab.search.active.is_none() {
+                        tab.ocr_search_hits.first().map(|hit| hit.page_index)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(page_index) = first_ocr_page {
+                    if let Some(tab) = self.tabs.get_mut(index) {
+                        if page_index < tab.session.page_count() {
+                            tab.view.current_page = page_index;
+                            tab.page_goto = Some(page_index);
+                            tab.scroll_to_y = None;
+                        }
+                    }
+                } else {
+                    self.navigate_to_tab_search_hit(tab_id);
+                }
                 return;
             }
             let Some((key, page, page_index, generation, epoch)) = request else {
@@ -1110,6 +1268,613 @@ impl Page2BitApp {
             selection: None,
         });
         self.notice = Some("Извлечение текста страницы…".to_string());
+    }
+
+    fn child_program() -> PathBuf {
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("page2bit"))
+    }
+
+    fn background_modal_open(&self) -> bool {
+        self.ocr_action.is_some()
+            || !self.conversion_jobs.is_empty()
+            || self.install_modal.is_some()
+            || self.recognize_choice.is_some()
+    }
+
+    fn alloc_job_id(&mut self) -> u64 {
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        self.next_job_id
+    }
+
+    fn copy_text_to_clipboard(&mut self, text: String) {
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text.clone())) {
+            Ok(()) => {
+                self.notice = Some(format!(
+                    "Скопировано в буфер обмена: {}",
+                    text.chars().count()
+                ))
+            }
+            Err(err) => self.show_error(format!(
+                "Не удалось скопировать текст в буфер обмена:\n{err}"
+            )),
+        }
+    }
+
+    fn apply_text_panel_action(&mut self, action: TextPanelAction) {
+        match action {
+            TextPanelAction::CopyText(text) => self.copy_text_to_clipboard(text),
+            TextPanelAction::Export { indices, format } => {
+                self.export_ocr_indices(self.active, &indices, format)
+            }
+            TextPanelAction::Recognize => self.trigger_recognize(),
+            TextPanelAction::GotoPage(index) => self.goto_page(index),
+        }
+    }
+
+    fn export_ocr_indices(&mut self, tab_index: usize, indices: &[usize], format: TargetFormat) {
+        let Some(tab) = self.tabs.get(tab_index) else {
+            return;
+        };
+        if tab.session.ocr_document(indices).is_none() {
+            self.show_error("Не удалось экспортировать: для выбранных страниц нет OCR".to_string());
+            return;
+        }
+        let base = text_export_base_name(tab);
+        let default_name = format!("{base}.{}", format.extension());
+        let Some(path) = ask_convert_save_path(format, &default_name) else {
+            return;
+        };
+        self.start_cached_export(tab_index, indices, format, path);
+    }
+
+    /// Start a cached-OCR export job writing to `target`. Returns `false` when
+    /// the tab is gone or any selected page has no OCR result.
+    fn start_cached_export(
+        &mut self,
+        tab_index: usize,
+        indices: &[usize],
+        format: TargetFormat,
+        target: PathBuf,
+    ) -> bool {
+        let Some(tab) = self.tabs.get(tab_index) else {
+            return false;
+        };
+        let Some(document) = tab.session.ocr_document(indices) else {
+            self.show_error("Не удалось экспортировать: для выбранных страниц нет OCR".to_string());
+            return false;
+        };
+        let id = self.alloc_job_id();
+        let label = if indices.len() == 1 {
+            format!("Страница {}", indices[0] + 1)
+        } else {
+            format!("Страниц: {}", indices.len())
+        };
+        let job = spawn_cached_conversion(id, label, format, target, document);
+        self.conversion_jobs.push(job);
+        self.notice = Some(format!("Экспорт в {}…", format.label()));
+        true
+    }
+
+    fn trigger_recognize(&mut self) {
+        if self.background_modal_open() {
+            self.notice = Some("Дождитесь завершения текущей операции".to_string());
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.loading_probe.is_some() || tab.session.page_count() == 0 {
+            return;
+        }
+        let count = tab.session.page_count();
+        let selected: Vec<usize> = tab
+            .selection
+            .selected()
+            .iter()
+            .copied()
+            .filter(|&index| index < count)
+            .collect();
+        let tab_id = tab.id;
+        let current = tab.view.current_page.min(count - 1);
+        if selected.is_empty() {
+            self.request_recognize_indices(tab_id, vec![current]);
+        } else {
+            self.recognize_choice = Some(RecognizeChoice {
+                tab_id,
+                selected_indices: selected,
+                current_index: current,
+            });
+        }
+    }
+
+    fn trigger_recognize_whole_document(&mut self) {
+        if self.background_modal_open() {
+            self.notice = Some("Дождитесь завершения текущей операции".to_string());
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.loading_probe.is_some() {
+            return;
+        }
+        let count = tab.session.page_count();
+        if count == 0 {
+            return;
+        }
+        let tab_id = tab.id;
+        self.request_recognize_indices(tab_id, (0..count).collect());
+    }
+
+    fn request_recognize_indices(&mut self, tab_id: u64, indices: Vec<usize>) {
+        let status = unidoc_status();
+        self.unidoc_status = status.clone();
+        let Some(index) = self.find_tab_index(tab_id) else {
+            return;
+        };
+        let count = self.tabs[index].session.page_count();
+        let mut indices: Vec<usize> = indices.into_iter().filter(|&i| i < count).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.is_empty() {
+            return;
+        }
+        let page_ids: Vec<PageId> = indices
+            .iter()
+            .map(|&i| self.tabs[index].session.pages()[i].id)
+            .collect();
+        if !status.installed {
+            self.open_install_prompt(Some(PendingAfterInstall::Recognize { tab_id, page_ids }));
+            return;
+        }
+        self.begin_recognize(tab_id, page_ids);
+    }
+
+    fn open_install_prompt(&mut self, pending: Option<PendingAfterInstall>) {
+        self.install_modal = Some(InstallModal {
+            phase: InstallPhase::Prompt,
+            updates: None,
+            pending,
+        });
+    }
+
+    fn begin_recognize(&mut self, tab_id: u64, page_ids: Vec<PageId>) {
+        if self.ocr_action.is_some() {
+            self.notice = Some("Распознавание уже выполняется".to_string());
+            return;
+        }
+        let Some(index) = self.find_tab_index(tab_id) else {
+            return;
+        };
+        let prepared = {
+            let tab = &self.tabs[index];
+            let indices: Vec<usize> = page_ids
+                .iter()
+                .filter_map(|id| tab.session.pages().iter().position(|page| page.id == *id))
+                .collect();
+            if indices.is_empty() {
+                Err("Не удалось распознать: страницы были изменены".to_string())
+            } else {
+                let resolved_ids: Vec<PageId> =
+                    indices.iter().map(|&i| tab.session.pages()[i].id).collect();
+                match save_plan(&tab.session, Some(&indices)) {
+                    Ok(plan) => Ok((indices, resolved_ids, plan)),
+                    Err(err) => Err(format!(
+                        "Не удалось подготовить PDF для распознавания:\n{}",
+                        err.message
+                    )),
+                }
+            }
+        };
+        let (indices, resolved_ids, plan) = match prepared {
+            Ok(value) => value,
+            Err(message) => {
+                self.show_error(message);
+                return;
+            }
+        };
+        let temp_dir = match tempfile::Builder::new().prefix("page2bit-ocr-").tempdir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                self.show_error(format!("Не удалось создать временный каталог:\n{err}"));
+                return;
+            }
+        };
+        let subset = temp_dir.path().join("subset.pdf");
+        let label = if resolved_ids.len() == 1 {
+            format!("Страница {}", indices[0] + 1)
+        } else {
+            format!("Страниц: {}", resolved_ids.len())
+        };
+        self.ocr_action = Some(OcrAction {
+            tab_id,
+            page_ids: resolved_ids,
+            label,
+            temp_dir,
+            cancel: Arc::new(AtomicBool::new(false)),
+            phase: OcrPhase::Preparing,
+            updates: None,
+        });
+        let request_id = self.alloc_request_id();
+        self.pending_writes.insert(
+            request_id,
+            PendingWrite {
+                tab_id,
+                kind: WriteKind::OcrSubset,
+            },
+        );
+        self.worker.send(WorkerCommand::WritePdf {
+            plan,
+            out: subset,
+            request_id,
+        });
+        self.notice = Some("Подготовка распознавания…".to_string());
+    }
+
+    fn start_ocr_child(&mut self) {
+        let Some(action) = self.ocr_action.as_mut() else {
+            return;
+        };
+        if action.cancel.load(Ordering::SeqCst) {
+            self.ocr_action = None;
+            self.notice = Some("Распознавание отменено".to_string());
+            return;
+        }
+        let subset = action.temp_dir.path().join("subset.pdf");
+        let json_out = action.temp_dir.path().join("ocr.json");
+        let (sender, receiver) = mpsc::channel();
+        action.updates = Some(receiver);
+        action.phase = OcrPhase::Running {
+            fraction: 0.0,
+            stage: "Запуск…".to_string(),
+        };
+        let cancel = Arc::clone(&action.cancel);
+        let program = Self::child_program();
+        let spawned = thread::Builder::new()
+            .name("page2bit-ocr".to_string())
+            .spawn(move || {
+                let mut progress = |event: ChildProgress| {
+                    let _ = sender.send(OcrUpdate::Running {
+                        fraction: event.fraction,
+                        stage: event.stage,
+                    });
+                };
+                let args: Vec<OsString> = vec![
+                    OsString::from("parse"),
+                    subset.as_os_str().to_os_string(),
+                    OsString::from("--engine"),
+                    OsString::from("unidoc"),
+                    OsString::from("--json-out"),
+                    json_out.as_os_str().to_os_string(),
+                    OsString::from("--progress-json"),
+                ];
+                let update = match run_with_json_progress(&program, &args, &mut progress, &cancel) {
+                    Err(message) if message == "cancelled" => OcrUpdate::Cancelled,
+                    Err(message) => OcrUpdate::Failed(message),
+                    Ok(_) => match std::fs::read(&json_out) {
+                        Err(err) => {
+                            OcrUpdate::Failed(format!("не удалось прочитать результат OCR: {err}"))
+                        }
+                        Ok(bytes) => match serde_json::from_slice::<Document>(&bytes) {
+                            Ok(document) => OcrUpdate::Completed(document),
+                            Err(err) => OcrUpdate::Failed(format!("некорректный JSON OCR: {err}")),
+                        },
+                    },
+                };
+                let _ = sender.send(update);
+            });
+        if let Err(err) = spawned {
+            self.ocr_action = None;
+            self.show_error(format!("Не удалось запустить распознавание:\n{err}"));
+        }
+    }
+
+    fn poll_ocr_action(&mut self) {
+        let mut terminal: Option<OcrUpdate> = None;
+        if let Some(action) = self.ocr_action.as_mut() {
+            if let Some(receiver) = &action.updates {
+                while let Ok(update) = receiver.try_recv() {
+                    match update {
+                        OcrUpdate::Running { fraction, stage } => {
+                            action.phase = OcrPhase::Running {
+                                fraction: if fraction.is_finite() {
+                                    fraction.clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                },
+                                stage,
+                            };
+                        }
+                        other => {
+                            terminal = Some(other);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(update) = terminal else {
+            return;
+        };
+        let Some(action) = self.ocr_action.take() else {
+            return;
+        };
+        match update {
+            OcrUpdate::Completed(document) => match map_ocr_pages(document, &action.page_ids) {
+                Ok(mapped) => {
+                    if let Some(index) = self.find_tab_index(action.tab_id) {
+                        let tab = &mut self.tabs[index];
+                        for (page_id, page) in mapped {
+                            tab.session.set_ocr(page_id, page);
+                        }
+                        self.notice =
+                            Some(format!("Распознано страниц: {}", action.page_ids.len()));
+                    } else {
+                        self.notice =
+                            Some("Распознавание завершено, но вкладка закрыта".to_string());
+                    }
+                }
+                Err(message) => self.show_error(format!("Не удалось применить OCR:\n{message}")),
+            },
+            OcrUpdate::Failed(message) => {
+                self.show_error(format!("Не удалось распознать страницы:\n{message}"))
+            }
+            OcrUpdate::Cancelled => self.notice = Some("Распознавание отменено".to_string()),
+            OcrUpdate::Running { .. } => {}
+        }
+    }
+
+    fn trigger_convert(&mut self, format: TargetFormat) {
+        if self.background_modal_open() {
+            self.notice = Some("Дождитесь завершения текущей операции".to_string());
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.loading_probe.is_some() || tab.session.page_count() == 0 {
+            return;
+        }
+        let count = tab.session.page_count();
+        let indices = tab.selection.selected_or_all(count);
+        let base = text_export_base_name(tab);
+        let default_name = format!("{base}.{}", format.extension());
+        let Some(path) = ask_convert_save_path(format, &default_name) else {
+            return;
+        };
+        let tab_id = tab.id;
+        self.start_conversion_indices(tab_id, indices, format, path, false);
+    }
+
+    fn start_conversion_indices(
+        &mut self,
+        tab_id: u64,
+        indices: Vec<usize>,
+        format: TargetFormat,
+        target: PathBuf,
+        assume_installed: bool,
+    ) {
+        let Some(index) = self.find_tab_index(tab_id) else {
+            return;
+        };
+        let count = self.tabs[index].session.page_count();
+        let mut indices: Vec<usize> = indices.into_iter().filter(|&i| i < count).collect();
+        indices.sort_unstable();
+        indices.dedup();
+        if indices.is_empty() {
+            return;
+        }
+        let all_have_ocr = indices
+            .iter()
+            .all(|&i| self.tabs[index].session.ocr_for_page_index(i).is_some());
+        if choose_conversion_source(all_have_ocr) == ConversionSource::CachedOcr {
+            let Some(document) = self.tabs[index].session.ocr_document(&indices) else {
+                self.show_error("Не удалось собрать документ из OCR".to_string());
+                return;
+            };
+            let id = self.alloc_job_id();
+            let label = if indices.len() == 1 {
+                format!("Страница {}", indices[0] + 1)
+            } else {
+                format!("Страниц: {}", indices.len())
+            };
+            let job = spawn_cached_conversion(id, label, format, target, document);
+            self.conversion_jobs.push(job);
+            self.notice = Some(format!("Конвертация в {}…", format.label()));
+            return;
+        }
+        if !assume_installed {
+            let status = unidoc_status();
+            self.unidoc_status = status.clone();
+            if !status.installed {
+                let page_ids: Vec<PageId> = indices
+                    .iter()
+                    .map(|&i| self.tabs[index].session.pages()[i].id)
+                    .collect();
+                self.open_install_prompt(Some(PendingAfterInstall::Convert {
+                    tab_id,
+                    page_ids,
+                    format,
+                    target,
+                }));
+                return;
+            }
+        }
+        let page_ids: Vec<PageId> = indices
+            .iter()
+            .map(|&i| self.tabs[index].session.pages()[i].id)
+            .collect();
+        self.begin_child_conversion(tab_id, page_ids, format, target);
+    }
+
+    fn begin_child_conversion(
+        &mut self,
+        tab_id: u64,
+        page_ids: Vec<PageId>,
+        format: TargetFormat,
+        target: PathBuf,
+    ) {
+        let Some(index) = self.find_tab_index(tab_id) else {
+            return;
+        };
+        let prepared = {
+            let tab = &self.tabs[index];
+            let indices: Vec<usize> = page_ids
+                .iter()
+                .filter_map(|id| tab.session.pages().iter().position(|page| page.id == *id))
+                .collect();
+            if indices.is_empty() {
+                Err("Не удалось конвертировать: страницы были изменены".to_string())
+            } else {
+                match save_plan(&tab.session, Some(&indices)) {
+                    Ok(plan) => Ok((indices, plan, tab.session.page_count())),
+                    Err(err) => Err(format!(
+                        "Не удалось подготовить PDF для конвертации:\n{}",
+                        err.message
+                    )),
+                }
+            }
+        };
+        let (indices, plan, total_pages) = match prepared {
+            Ok(value) => value,
+            Err(message) => {
+                self.show_error(message);
+                return;
+            }
+        };
+        let id = self.alloc_job_id();
+        let label = if indices.len() == 1 {
+            format!("Страница {}", indices[0] + 1)
+        } else if indices.len() == total_pages {
+            "Весь документ".to_string()
+        } else {
+            format!("Страниц: {}", indices.len())
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = match ConversionJob::new_preparing(id, label, format, target, cancel) {
+            Ok(job) => job,
+            Err(message) => {
+                self.show_error(format!("Не удалось создать задачу конвертации:\n{message}"));
+                return;
+            }
+        };
+        let subset = job.temp_dir.path().join("subset.pdf");
+        self.conversion_jobs.push(job);
+        let request_id = self.alloc_request_id();
+        self.pending_writes.insert(
+            request_id,
+            PendingWrite {
+                tab_id,
+                kind: WriteKind::JobSubset { job_id: id },
+            },
+        );
+        self.worker.send(WorkerCommand::WritePdf {
+            plan,
+            out: subset,
+            request_id,
+        });
+        self.notice = Some(format!("Подготовка конвертации в {}…", format.label()));
+    }
+
+    fn poll_jobs(&mut self) {
+        for job in &mut self.conversion_jobs {
+            job.poll();
+        }
+    }
+
+    fn start_install(&mut self) {
+        let pending = self
+            .install_modal
+            .as_ref()
+            .and_then(|modal| modal.pending.clone());
+        let (sender, receiver) = mpsc::channel();
+        let progress_sender = sender.clone();
+        let spawned = thread::Builder::new()
+            .name("page2bit-unidoc-install".to_string())
+            .spawn(move || {
+                let mut progress = |value: &serde_json::Value| {
+                    let (fraction, stage) = map_install_progress(value);
+                    let _ = progress_sender.send(InstallUpdate::Progress { fraction, stage });
+                };
+                let result = install_unidoc_pack(Some(&mut progress)).map_err(|err| err.message);
+                let _ = sender.send(InstallUpdate::Finished(result));
+            });
+        match spawned {
+            Ok(_) => {
+                self.install_modal = Some(InstallModal {
+                    phase: InstallPhase::Installing {
+                        fraction: 0.0,
+                        stage: "Подготовка…".to_string(),
+                    },
+                    updates: Some(receiver),
+                    pending,
+                });
+            }
+            Err(err) => {
+                if let Some(modal) = self.install_modal.as_mut() {
+                    modal.phase =
+                        InstallPhase::Failed(format!("не удалось запустить установку: {err}"));
+                }
+            }
+        }
+    }
+
+    fn poll_install_modal(&mut self) {
+        let mut finished: Option<Result<UnidocStatus, String>> = None;
+        if let Some(modal) = self.install_modal.as_mut() {
+            if let Some(receiver) = &modal.updates {
+                while let Ok(update) = receiver.try_recv() {
+                    match update {
+                        InstallUpdate::Progress { fraction, stage } => {
+                            modal.phase = InstallPhase::Installing {
+                                fraction: if fraction.is_finite() {
+                                    fraction.clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                },
+                                stage,
+                            };
+                        }
+                        InstallUpdate::Finished(result) => finished = Some(result),
+                    }
+                }
+            }
+        }
+        let Some(result) = finished else {
+            return;
+        };
+        if let Some(modal) = self.install_modal.as_mut() {
+            modal.updates = None;
+            match result {
+                Ok(status) => {
+                    self.unidoc_status = status;
+                    modal.phase = InstallPhase::Installed;
+                }
+                Err(message) => {
+                    modal.phase = InstallPhase::Failed(message);
+                }
+            }
+        }
+    }
+
+    fn resume_pending_after_install(&mut self, pending: PendingAfterInstall) {
+        match pending {
+            PendingAfterInstall::Recognize { tab_id, page_ids } => {
+                self.begin_recognize(tab_id, page_ids)
+            }
+            PendingAfterInstall::Convert {
+                tab_id,
+                page_ids,
+                format,
+                target,
+            } => self.begin_child_conversion(tab_id, page_ids, format, target),
+        }
+    }
+
+    fn poll_background(&mut self) {
+        self.poll_jobs();
+        self.poll_ocr_action();
+        self.poll_install_modal();
     }
 
     fn delete_selected(&mut self) {
@@ -1835,6 +2600,47 @@ impl Page2BitApp {
                     }
                 }
             },
+            WriteKind::OcrSubset => match result {
+                Ok(()) => self.start_ocr_child(),
+                Err(message) => {
+                    let cancelled = self
+                        .ocr_action
+                        .as_ref()
+                        .is_some_and(|action| action.cancel.load(Ordering::SeqCst));
+                    self.ocr_action = None;
+                    if cancelled {
+                        self.notice = Some("Распознавание отменено".to_string());
+                    } else {
+                        self.show_error(format!(
+                            "Не удалось подготовить PDF для распознавания:\n{message}"
+                        ));
+                    }
+                }
+            },
+            WriteKind::JobSubset { job_id } => match result {
+                Ok(()) => {
+                    let position = self.conversion_jobs.iter().position(|job| job.id == job_id);
+                    if let Some(position) = position {
+                        if self.conversion_jobs[position].cancel.load(Ordering::SeqCst) {
+                            self.conversion_jobs[position].state = JobState::Cancelled;
+                        } else {
+                            let program = Self::child_program();
+                            let job = self.conversion_jobs.remove(position);
+                            let subset = job.temp_dir.path().join("subset.pdf");
+                            let job = job.start_child_process(program, subset);
+                            self.conversion_jobs.insert(position, job);
+                        }
+                    }
+                }
+                Err(message) => {
+                    if let Some(job) = self.conversion_jobs.iter_mut().find(|job| job.id == job_id)
+                    {
+                        job.state = JobState::Failed(format!(
+                            "Не удалось подготовить PDF для конвертации:\n{message}"
+                        ));
+                    }
+                }
+            },
         }
         // Resume Insert/Append batches that were queued while this save was
         // in flight (or during the reload that follows a save-over-source).
@@ -2258,6 +3064,7 @@ impl Page2BitApp {
     fn handle_hotkeys(&mut self, ctx: &Context) {
         if self.error_dialog.is_some()
             || self.close_prompt.is_some()
+            || self.background_modal_open()
             || ctx.egui_wants_keyboard_input()
         {
             return;
@@ -2379,6 +3186,7 @@ impl Page2BitApp {
             loaded: tab.loading_probe.is_none(),
             has_selection: selected_count > 0,
             saving: self.saving_in_flight(tab.id),
+            text_panel_open: tab.text_panel_open,
         })
     }
 
@@ -2404,6 +3212,12 @@ impl Page2BitApp {
             || !self.pending_inserts.is_empty()
             || !self.insert_batches.is_empty()
             || !self.pending_text.is_empty()
+            || self.ocr_action.is_some()
+            || self.conversion_jobs.iter().any(|job| job.is_active())
+            || self
+                .install_modal
+                .as_ref()
+                .is_some_and(|modal| matches!(modal.phase, InstallPhase::Installing { .. }))
             || self.tabs.iter().any(|tab| {
                 tab.loading_probe.is_some()
                     || !tab.pending.is_empty()
@@ -2508,6 +3322,288 @@ impl Page2BitApp {
             self.confirm_close_prompt_cancel();
         }
     }
+
+    fn show_recognize_choice(&mut self, ctx: &Context) {
+        if self.install_modal.is_some() || self.ocr_action.is_some() {
+            return;
+        }
+        let Some(choice) = self.recognize_choice.clone() else {
+            return;
+        };
+        let mut selected_action = false;
+        let mut current_action = false;
+        let mut cancel = false;
+        let modal = Modal::new(Id::unique("page2bit-recognize-choice")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading("Что распознать?");
+            ui.add_space(6.0);
+            ui.label(format!(
+                "Выбрано страниц: {}. Текущая страница: {}.",
+                choice.selected_indices.len(),
+                choice.current_index + 1
+            ));
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Отмена").clicked() {
+                    cancel = true;
+                }
+                if ui.button("Вся страница (текущая)").clicked() {
+                    current_action = true;
+                }
+                if ui.button("Выбранные страницы").clicked() {
+                    selected_action = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if selected_action || current_action || cancel {
+            self.recognize_choice = None;
+        }
+        if selected_action {
+            self.request_recognize_indices(choice.tab_id, choice.selected_indices);
+        } else if current_action {
+            self.request_recognize_indices(choice.tab_id, vec![choice.current_index]);
+        }
+    }
+
+    fn show_ocr_modal(&mut self, ctx: &Context) {
+        if self.install_modal.is_some() {
+            return;
+        }
+        let Some(action) = self.ocr_action.as_ref() else {
+            return;
+        };
+        let label = action.label.clone();
+        let progress = match &action.phase {
+            OcrPhase::Preparing => None,
+            OcrPhase::Running { fraction, stage } => Some((
+                if fraction.is_finite() {
+                    fraction.clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                },
+                stage.clone(),
+            )),
+        };
+        let cancelling = action.cancel.load(Ordering::SeqCst);
+        let mut cancel = false;
+        let _modal = Modal::new(Id::unique("page2bit-ocr-modal")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading("Распознавание (UniDoc)");
+            ui.label(label.as_str());
+            ui.add_space(6.0);
+            match &progress {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Подготовка PDF…");
+                    });
+                }
+                Some((fraction, stage)) => {
+                    ui.add(ProgressBar::new(*fraction).show_percentage());
+                    ui.label(stage.as_str());
+                }
+            }
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !cancelling,
+                        Button::new(if cancelling {
+                            "Отмена…"
+                        } else {
+                            "Отмена"
+                        }),
+                    )
+                    .clicked()
+                {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            if let Some(action) = self.ocr_action.as_ref() {
+                action.cancel.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn show_conversion_modal(&mut self, ctx: &Context) {
+        if self.install_modal.is_some() {
+            return;
+        }
+        let Some(job) = self.conversion_jobs.first() else {
+            return;
+        };
+        let format = job.format;
+        let label = job.label.clone();
+        let state = job.state.clone();
+        let terminal = job.state.is_terminal();
+        let mut cancel = false;
+        let mut close = false;
+        let modal = Modal::new(Id::unique("page2bit-convert-modal")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading(format!("Конвертация в {}", format.label()));
+            ui.label(label.as_str());
+            ui.add_space(6.0);
+            match &state {
+                JobState::Preparing => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Подготовка PDF…");
+                    });
+                }
+                JobState::Running { fraction, stage } => {
+                    ui.add(
+                        ProgressBar::new(if fraction.is_finite() {
+                            fraction.clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        })
+                        .show_percentage(),
+                    );
+                    ui.label(stage.as_str());
+                }
+                JobState::Done { target } => {
+                    ui.label(format!("Готово: {}", target.display()));
+                }
+                JobState::Failed(message) => {
+                    ui.colored_label(Color32::from_rgb(215, 75, 75), message.as_str());
+                }
+                JobState::Cancelled => {
+                    ui.label("Отменено.");
+                }
+            }
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                if terminal {
+                    if ui.button("Закрыть").clicked() {
+                        close = true;
+                    }
+                } else if ui.button("Отмена").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if modal.should_close() && terminal {
+            close = true;
+        }
+        if cancel {
+            if let Some(job) = self.conversion_jobs.first() {
+                job.request_cancel();
+            }
+        }
+        if close {
+            let job = self.conversion_jobs.remove(0);
+            if let JobState::Done { target } = &job.state {
+                self.notice = Some(format!("Сохранено: {}", target.display()));
+            }
+        }
+    }
+
+    fn show_install_modal(&mut self, ctx: &Context) {
+        let Some(modal_state) = self.install_modal.as_ref() else {
+            return;
+        };
+        let phase = modal_state.phase.clone();
+        let has_pending = modal_state.pending.is_some();
+        let mut install = false;
+        let mut cancel_prompt = false;
+        let mut close = false;
+        let mut continue_action = false;
+        let mut retry = false;
+        let modal = Modal::new(Id::unique("page2bit-install-modal")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading("UniDoc");
+            ui.add_space(6.0);
+            match &phase {
+                InstallPhase::Prompt => {
+                    ui.add(
+                        Label::new(format!(
+                            "Для конвертации/распознавания нужен UniDoc {} (~43 МБ).",
+                            UNIDOC_PACK_VERSION
+                        ))
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label("Пакет будет скачан с GitHub Releases и проверен по SHA-256.");
+                    ui.add_space(10.0);
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Отмена").clicked() {
+                            cancel_prompt = true;
+                        }
+                        if ui.button("Установить").clicked() {
+                            install = true;
+                        }
+                    });
+                }
+                InstallPhase::Installing { fraction, stage } => {
+                    ui.add(
+                        ProgressBar::new(if fraction.is_finite() {
+                            fraction.clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        })
+                        .show_percentage(),
+                    );
+                    ui.label(stage.as_str());
+                    ui.add_space(4.0);
+                    ui.label("Не закрывайте приложение до завершения установки.");
+                }
+                InstallPhase::Installed => {
+                    ui.label("Установлено.");
+                    if has_pending {
+                        ui.add_space(4.0);
+                        ui.label("Действие можно продолжить.");
+                    }
+                    ui.add_space(10.0);
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Закрыть").clicked() {
+                            close = true;
+                        }
+                        if has_pending && ui.button("Продолжить").clicked() {
+                            continue_action = true;
+                        }
+                    });
+                }
+                InstallPhase::Failed(message) => {
+                    ui.colored_label(
+                        Color32::from_rgb(215, 75, 75),
+                        "Не удалось установить UniDoc",
+                    );
+                    ui.add(Label::new(message.as_str()).wrap());
+                    ui.add_space(10.0);
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Закрыть").clicked() {
+                            close = true;
+                        }
+                        if ui.button("Повторить").clicked() {
+                            retry = true;
+                        }
+                    });
+                }
+            }
+        });
+        let dialog_closed =
+            modal.should_close() && !matches!(phase, InstallPhase::Installing { .. });
+        if install {
+            self.start_install();
+        } else if cancel_prompt || close || dialog_closed {
+            self.install_modal = None;
+        } else if retry {
+            if let Some(modal) = self.install_modal.as_mut() {
+                modal.phase = InstallPhase::Prompt;
+            }
+        } else if continue_action {
+            if let Some(modal) = self.install_modal.take() {
+                if let Some(pending) = modal.pending {
+                    self.resume_pending_after_install(pending);
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for Page2BitApp {
@@ -2522,6 +3618,7 @@ impl Page2BitApp {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         self.handle_window_close_request(&ctx, close_requested);
         self.handle_events(&ctx);
+        self.poll_background();
         self.handle_hotkeys(&ctx);
 
         let dropped_files: Vec<PathBuf> = ctx.input(|i| {
@@ -2549,6 +3646,28 @@ impl Page2BitApp {
 
         for action in actions.drain(..) {
             self.apply_action(action, &ctx);
+        }
+
+        let mut open_install_prompt = false;
+        if !self.unidoc_status.installed {
+            egui::Panel::top("page2bit-unidoc-banner").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "UniDoc {} не установлен — распознавание и конвертация требуют установки.",
+                        UNIDOC_PACK_VERSION
+                    ));
+                    if ui
+                        .button("Установить UniDoc…")
+                        .on_hover_text("Скачать и установить UniDoc (≈43 МБ)")
+                        .clicked()
+                    {
+                        open_install_prompt = true;
+                    }
+                });
+            });
+        }
+        if open_install_prompt && !self.background_modal_open() {
+            self.open_install_prompt(None);
         }
 
         // Search bar panel above the canvas while open for the active tab.
@@ -2616,14 +3735,37 @@ impl Page2BitApp {
             }
         }
 
+        // Right collapsible «Текст» OCR panel for the active tab.
+        if self.tabs.get(self.active).is_some_and(|tab| {
+            tab.loading_probe.is_none() && tab.session.page_count() > 0 && tab.text_panel_open
+        }) {
+            let mut panel_actions = Vec::new();
+            {
+                let tab = &mut self.tabs[self.active];
+                egui::Panel::right("page2bit-text-panel")
+                    .resizable(true)
+                    .default_size(300.0)
+                    .min_size(220.0)
+                    .max_size(520.0)
+                    .show(ui, |ui| {
+                        render_text_panel(ui, tab, &mut panel_actions);
+                    });
+            }
+            for action in panel_actions {
+                self.apply_text_panel_action(action);
+            }
+        }
+
         let active = self.active;
+        let background_modal = self.background_modal_open();
         let tabs = &mut self.tabs;
         let worker = &self.worker;
         let pending_renders = &mut self.pending_renders;
         let pending_text = &mut self.pending_text;
         let text_drag = &mut self.text_drag;
         let next_request_id = &mut self.next_request_id;
-        let text_interaction_enabled = self.error_dialog.is_none() && self.close_prompt.is_none();
+        let text_interaction_enabled =
+            self.error_dialog.is_none() && self.close_prompt.is_none() && !background_modal;
         let last_error = self.last_error.clone();
         let notice = self.notice.clone();
 
@@ -2696,6 +3838,10 @@ impl Page2BitApp {
 
         self.show_error_dialog(&ctx);
         self.show_close_prompt(&ctx);
+        self.show_recognize_choice(&ctx);
+        self.show_ocr_modal(&ctx);
+        self.show_conversion_modal(&ctx);
+        self.show_install_modal(&ctx);
 
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -2942,6 +4088,39 @@ fn render_toolbar(ui: &mut Ui, info: Option<&ToolbarInfo>, actions: &mut Vec<Act
         {
             actions.push(Action::ExportText);
         }
+        let text_panel_open = info.map(|i| i.text_panel_open).unwrap_or(false);
+        if ui
+            .add_enabled(has_doc, Button::new("Текст").selected(text_panel_open))
+            .on_hover_text("Панель распознанного текста (OCR)")
+            .on_disabled_hover_text("Нет страниц")
+            .clicked()
+        {
+            actions.push(Action::ToggleTextPanel);
+        }
+        if ui
+            .add_enabled(has_doc, Button::new("Распознать"))
+            .on_hover_text("Распознать выбранные страницы или текущую страницу (UniDoc)")
+            .on_disabled_hover_text("Нет страниц для распознавания")
+            .clicked()
+        {
+            actions.push(Action::Recognize);
+        }
+        ui.menu_button("▾", |ui| {
+            if ui.button("Распознать весь документ").clicked() {
+                actions.push(Action::RecognizeWholeDocument);
+                ui.close();
+            }
+        });
+        ui.add_enabled_ui(has_doc, |ui| {
+            ui.menu_button("Конвертировать", |ui| {
+                for format in TargetFormat::ALL {
+                    if ui.button(format!("В {}", format.label())).clicked() {
+                        actions.push(Action::Convert(format));
+                        ui.close();
+                    }
+                }
+            });
+        });
         ui.separator();
 
         if ui
@@ -3775,6 +4954,17 @@ fn render_search_bar(ui: &mut Ui, tab: &mut DocumentTab, actions: &mut Vec<Searc
             actions.push(SearchBarAction::Close);
         }
     });
+    if !tab.search_run.active && !tab.ocr_search_hits.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("OCR:");
+            for hit in &tab.ocr_search_hits {
+                let label = format!("стр. {} — {}", hit.page_index + 1, hit.snippet);
+                if ui.link(label).on_hover_text("Перейти к странице").clicked() {
+                    actions.push(SearchBarAction::GotoOcrHit(hit.page_index));
+                }
+            }
+        });
+    }
     ui.add_space(2.0);
 }
 
@@ -3787,7 +4977,41 @@ fn search_query_changed(tab: &mut DocumentTab) {
     }
     tab.search.matches.clear();
     tab.search.active = None;
+    tab.ocr_search_hits.clear();
     tab.search_edit_at = Some(Instant::now());
+}
+
+/// Recompute OCR search hits for the active search query, keeping only
+/// recognized pages that have no PDFium text layer.
+fn update_ocr_search_hits(tab: &mut DocumentTab) {
+    let query = tab.search.query.trim().to_string();
+    if query.is_empty() {
+        tab.ocr_search_hits.clear();
+        return;
+    }
+    let hits = search_ocr_text(&tab.session, &query);
+    let view_rotation = tab.view.view_rotation;
+    let mut kept = Vec::new();
+    for hit in hits {
+        let has_pdf_text = tab
+            .session
+            .pages()
+            .get(hit.page_index)
+            .map(|page_ref| {
+                let key = TextCacheKey {
+                    page_id: page_ref.id,
+                    rotation: effective_rotation(page_ref.rotation, view_rotation),
+                };
+                tab.texts
+                    .get(&key)
+                    .is_some_and(|layer| !layer.text.text.trim().is_empty())
+            })
+            .unwrap_or(false);
+        if !has_pdf_text {
+            kept.push(hit);
+        }
+    }
+    tab.ocr_search_hits = kept;
 }
 
 /// Selected text of `tab` using the cached layer it refers to, if non-empty.
@@ -3868,6 +5092,19 @@ fn default_text_name(tab: &DocumentTab, selection: bool) -> String {
     } else {
         format!("{base}-стр{}.txt", tab.view.current_page + 1)
     }
+}
+
+fn ask_convert_save_path(format: TargetFormat, default_name: &str) -> Option<PathBuf> {
+    let extension = format.extension();
+    let mut path = rfd::FileDialog::new()
+        .set_title(format!("Сохранить как {}", format.label()))
+        .add_filter(format.label(), &[extension])
+        .set_file_name(default_name)
+        .save_file()?;
+    if path.extension().is_none() {
+        path.set_extension(extension);
+    }
+    Some(path)
 }
 
 fn ask_text_save_path(tab: &DocumentTab, selection: bool) -> Option<PathBuf> {
@@ -5627,5 +6864,504 @@ mod tests {
             .collect();
         assert_eq!(before.len(), after.len());
         assert!(dir_target.is_dir());
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        value: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, value: old }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.value {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn synthetic_app_with_tab(page_count: usize) -> (Page2BitApp, u64) {
+        use page2bit_core::page_set::SourceKind;
+        let mut app = Page2BitApp::with_paths(Vec::new());
+        let mut tab = DocumentTab::new_loading(1, PathBuf::from("synthetic.pdf"), 1);
+        let info = SourceInfo {
+            kind: SourceKind::Pdf(PathBuf::from("synthetic.pdf")),
+            page_count,
+            page_sizes_pt: vec![[200.0, 300.0]; page_count],
+            page_rotations: vec![0; page_count],
+        };
+        tab.complete_probe(info).unwrap();
+        let tab_id = tab.id;
+        app.tabs.push(tab);
+        app.active = 0;
+        (app, tab_id)
+    }
+
+    fn ocr_test_page(text: &str) -> Arc<page2bit_render::model::Page> {
+        Arc::new(page2bit_render::model::Page {
+            number: 1,
+            width: 200.0,
+            height: 300.0,
+            blocks: vec![page2bit_render::model::Block {
+                kind: "text".to_string(),
+                text: text.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    fn running_ocr_action(
+        tab_id: u64,
+        page_ids: Vec<PageId>,
+    ) -> (OcrAction, mpsc::Sender<OcrUpdate>) {
+        let (tx, rx) = mpsc::channel();
+        let action = OcrAction {
+            tab_id,
+            page_ids,
+            label: "Тест".to_string(),
+            temp_dir: tempfile::tempdir().unwrap(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            phase: OcrPhase::Running {
+                fraction: 0.1,
+                stage: "parse".to_string(),
+            },
+            updates: Some(rx),
+        };
+        (action, tx)
+    }
+
+    fn fake_installed_status() -> UnidocStatus {
+        UnidocStatus {
+            installed: true,
+            version: Some("0.2.8".to_string()),
+            expected_version: "0.2.8".to_string(),
+            update_available: false,
+            path: "fake-unidoc".to_string(),
+            engine_path: Some("fake-unidoc/unidoc-engine.exe".to_string()),
+            error: None,
+            supported: true,
+            install_available: true,
+        }
+    }
+
+    #[test]
+    fn ocr_action_updates_state_applies_pages_and_reports_errors() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ctx = Context::default();
+        let (mut app, tab_id) = synthetic_app_with_tab(2);
+        let page_ids: Vec<PageId> = app.tabs[0]
+            .session
+            .pages()
+            .iter()
+            .map(|page| page.id)
+            .collect();
+        assert!(!app.tabs[0].session.dirty());
+
+        let (action, tx) = running_ocr_action(tab_id, vec![page_ids[0]]);
+        app.ocr_action = Some(action);
+        tx.send(OcrUpdate::Running {
+            fraction: 0.5,
+            stage: "ocr".to_string(),
+        })
+        .unwrap();
+        app.poll_ocr_action();
+        match app.ocr_action.as_ref().map(|action| &action.phase) {
+            Some(OcrPhase::Running { fraction, stage }) => {
+                assert!((fraction - 0.5).abs() < 1e-9);
+                assert_eq!(stage, "ocr");
+            }
+            _ => panic!("running progress was not applied"),
+        }
+        let document = Document {
+            pages: vec![(*ocr_test_page("recognized one")).clone()],
+            ..Document::default()
+        };
+        tx.send(OcrUpdate::Completed(document)).unwrap();
+        frame(&mut app, &ctx);
+        assert!(app.ocr_action.is_none());
+        assert!(app.error_dialog.is_none());
+        assert!(!app.tabs[0].session.dirty());
+        let stored = app.tabs[0].session.ocr_page(page_ids[0]).unwrap();
+        assert!(page2bit_core::page_set::page_plain_text(stored).contains("recognized one"));
+        assert!(app
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("Распознано")));
+
+        // Page count mismatch: error shown, action removed, existing OCR kept.
+        let (action, tx) = running_ocr_action(tab_id, vec![page_ids[1]]);
+        app.ocr_action = Some(action);
+        let mismatch = Document {
+            pages: vec![(*ocr_test_page("a")).clone(), (*ocr_test_page("b")).clone()],
+            ..Document::default()
+        };
+        tx.send(OcrUpdate::Completed(mismatch)).unwrap();
+        frame(&mut app, &ctx);
+        assert!(app.ocr_action.is_none());
+        let message = app.error_dialog.clone().expect("mismatch error shown");
+        assert!(
+            message.contains("OCR returned 2 pages, expected 1"),
+            "unexpected message: {message}"
+        );
+        assert!(app.tabs[0].session.ocr_page(page_ids[1]).is_none());
+        assert!(page2bit_core::page_set::page_plain_text(
+            app.tabs[0].session.ocr_page(page_ids[0]).unwrap()
+        )
+        .contains("recognized one"));
+        app.error_dialog = None;
+        app.last_error = None;
+
+        // Failure keeps existing OCR untouched.
+        let (action, tx) = running_ocr_action(tab_id, vec![page_ids[1]]);
+        app.ocr_action = Some(action);
+        tx.send(OcrUpdate::Failed("parse failed".to_string()))
+            .unwrap();
+        frame(&mut app, &ctx);
+        assert!(app.ocr_action.is_none());
+        assert!(app
+            .error_dialog
+            .clone()
+            .unwrap_or_default()
+            .contains("parse failed"));
+        assert!(app.tabs[0].session.ocr_page(page_ids[1]).is_none());
+        app.error_dialog = None;
+        app.last_error = None;
+
+        // Cancellation is reported as a notice and stores nothing.
+        let (action, tx) = running_ocr_action(tab_id, vec![page_ids[1]]);
+        app.ocr_action = Some(action);
+        tx.send(OcrUpdate::Cancelled).unwrap();
+        frame(&mut app, &ctx);
+        assert!(app.ocr_action.is_none());
+        assert!(app.tabs[0].session.ocr_page(page_ids[1]).is_none());
+        assert!(app
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("отменено")));
+    }
+
+    #[test]
+    fn missing_unidoc_shows_explicit_install_prompt_and_continue_reruns_action() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let missing_dir = temp.path().join("missing-unidoc");
+        let _env = EnvGuard::set("PDFTOALL_UNIDOC_DIR", missing_dir.to_str().unwrap());
+        let ctx = Context::default();
+
+        // Startup reports the missing pack without downloading or prompting.
+        let (mut app, tab_id) = synthetic_app_with_tab(2);
+        assert!(!app.unidoc_status.installed);
+        assert!(app.install_modal.is_none());
+        assert!(!missing_dir.exists());
+
+        let page_ids: Vec<PageId> = app.tabs[0]
+            .session
+            .pages()
+            .iter()
+            .map(|page| page.id)
+            .collect();
+        app.tabs[0]
+            .session
+            .set_ocr(page_ids[0], ocr_test_page("existing"));
+        app.request_recognize_indices(tab_id, vec![0]);
+        assert!(app.ocr_action.is_none());
+        assert!(!missing_dir.exists());
+        let modal = app.install_modal.as_ref().expect("install prompt");
+        assert!(matches!(modal.phase, InstallPhase::Prompt));
+        let pending = modal.pending.clone().expect("pending recognition");
+        match &pending {
+            PendingAfterInstall::Recognize {
+                tab_id: id,
+                page_ids: ids,
+            } => {
+                assert_eq!(*id, tab_id);
+                assert_eq!(ids, &vec![page_ids[0]]);
+            }
+            _ => panic!("expected pending recognition"),
+        }
+
+        // Install progress/finish updates the modal; finishing does not start
+        // the pending action automatically.
+        let (tx, rx) = mpsc::channel();
+        app.install_modal = Some(InstallModal {
+            phase: InstallPhase::Installing {
+                fraction: 0.0,
+                stage: "…".to_string(),
+            },
+            updates: Some(rx),
+            pending: Some(pending),
+        });
+        tx.send(InstallUpdate::Progress {
+            fraction: 0.4,
+            stage: "Скачивание…".to_string(),
+        })
+        .unwrap();
+        frame(&mut app, &ctx);
+        match app.install_modal.as_ref().unwrap().phase {
+            InstallPhase::Installing { fraction, .. } => {
+                assert!((fraction - 0.4).abs() < 1e-9);
+            }
+            _ => panic!("expected install progress"),
+        }
+        tx.send(InstallUpdate::Finished(Ok(fake_installed_status())))
+            .unwrap();
+        frame(&mut app, &ctx);
+        assert!(app.unidoc_status.installed);
+        let modal = app.install_modal.as_ref().unwrap();
+        assert!(matches!(modal.phase, InstallPhase::Installed));
+        assert!(modal.pending.is_some());
+        assert!(app.ocr_action.is_none(), "recognition must not auto-start");
+
+        // «Продолжить» re-runs the pending recognition.
+        let pending = app.install_modal.take().unwrap().pending.unwrap();
+        app.resume_pending_after_install(pending);
+        assert!(app.ocr_action.is_some());
+        assert_eq!(app.ocr_action.as_ref().unwrap().page_ids, vec![page_ids[0]]);
+        assert!(page2bit_core::page_set::page_plain_text(
+            app.tabs[0].session.ocr_page(page_ids[0]).unwrap()
+        )
+        .contains("existing"));
+        drop(app);
+
+        // Conversion of pages without OCR requires UniDoc: explicit prompt
+        // with a pending conversion that is re-enqueued only after «Продолжить».
+        let (mut app, tab_id) = synthetic_app_with_tab(2);
+        let target = temp.path().join("out.docx");
+        app.start_conversion_indices(
+            tab_id,
+            vec![0, 1],
+            TargetFormat::Docx,
+            target.clone(),
+            false,
+        );
+        assert!(app.conversion_jobs.is_empty());
+        assert!(!target.exists());
+        let modal = app.install_modal.as_ref().expect("install prompt");
+        assert!(matches!(modal.phase, InstallPhase::Prompt));
+        let pending = modal.pending.clone().expect("pending conversion");
+        match &pending {
+            PendingAfterInstall::Convert {
+                format,
+                target: pending_target,
+                ..
+            } => {
+                assert_eq!(*format, TargetFormat::Docx);
+                assert_eq!(pending_target, &target);
+            }
+            _ => panic!("expected pending conversion"),
+        }
+        let pending = app.install_modal.take().unwrap().pending.unwrap();
+        app.resume_pending_after_install(pending.clone());
+        assert_eq!(app.conversion_jobs.len(), 1);
+        assert_eq!(app.conversion_jobs[0].format, TargetFormat::Docx);
+        assert_eq!(app.conversion_jobs[0].target, target);
+        assert!(app.conversion_jobs[0].is_active());
+
+        // Failed install keeps the pending action for retry and shows the error.
+        let (tx, rx) = mpsc::channel();
+        app.install_modal = Some(InstallModal {
+            phase: InstallPhase::Installing {
+                fraction: 0.0,
+                stage: "…".to_string(),
+            },
+            updates: Some(rx),
+            pending: Some(pending),
+        });
+        tx.send(InstallUpdate::Finished(Err("SHA-256 mismatch".to_string())))
+            .unwrap();
+        frame(&mut app, &ctx);
+        let modal = app.install_modal.as_ref().unwrap();
+        match &modal.phase {
+            InstallPhase::Failed(message) => assert!(message.contains("SHA-256")),
+            _ => panic!("expected failed install state"),
+        }
+        assert!(modal.pending.is_some());
+
+        let empty = Page2BitApp::with_paths(Vec::new());
+        assert!(empty.install_modal.is_none());
+        assert!(!empty.unidoc_status.installed);
+        drop(empty);
+        assert!(!missing_dir.exists(), "no pack was downloaded by the UI");
+    }
+
+    #[test]
+    fn cached_ocr_export_writes_rendered_files_and_subset_failures_are_reported() {
+        let _guard = APP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let (mut app, _tab_id) = synthetic_app_with_tab(2);
+        let page_ids: Vec<PageId> = app.tabs[0]
+            .session
+            .pages()
+            .iter()
+            .map(|page| page.id)
+            .collect();
+        app.tabs[0]
+            .session
+            .set_ocr(page_ids[0], ocr_test_page("Cached export alpha"));
+        app.tabs[0]
+            .session
+            .set_ocr(page_ids[1], ocr_test_page("Second page beta"));
+        assert!(!app.tabs[0].session.dirty());
+
+        // The text panel renders OCR text and search hits without errors.
+        app.tabs[0].text_panel_open = true;
+        app.tabs[0].ocr_query = "beta".to_string();
+        app.tabs[0].view.current_page = 1;
+        frame(&mut app, &ctx);
+        assert!(app.error_dialog.is_none());
+
+        // Selected OCR pages export through the cached Markdown renderer.
+        let md_target = temp.path().join("export.md");
+        assert!(app.start_cached_export(0, &[0, 1], TargetFormat::Md, md_target.clone()));
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.conversion_jobs
+                    .first()
+                    .is_some_and(|job| job.is_terminal())
+            }),
+            "markdown export stuck: {:?}",
+            app.conversion_jobs.first().map(|job| job.state.clone())
+        );
+        assert_eq!(
+            app.conversion_jobs[0].state,
+            JobState::Done {
+                target: md_target.clone()
+            }
+        );
+        let markdown = std::fs::read_to_string(&md_target).unwrap();
+        assert!(markdown.contains("Cached export alpha"));
+        assert!(markdown.contains("Second page beta"));
+        let md_temp = app.conversion_jobs[0].temp_dir.path().to_path_buf();
+        app.conversion_jobs.remove(0);
+        assert!(!md_temp.exists(), "temp dir must be removed on job close");
+
+        // DOCX export is a valid zip containing the OCR text.
+        let docx_target = temp.path().join("export.docx");
+        assert!(app.start_cached_export(0, &[0], TargetFormat::Docx, docx_target.clone()));
+        assert!(
+            pump_until(&mut app, &ctx, Duration::from_secs(20), |app| {
+                app.conversion_jobs
+                    .first()
+                    .is_some_and(|job| job.is_terminal())
+            }),
+            "docx export stuck: {:?}",
+            app.conversion_jobs.first().map(|job| job.state.clone())
+        );
+        assert_eq!(
+            app.conversion_jobs[0].state,
+            JobState::Done {
+                target: docx_target.clone()
+            }
+        );
+        let bytes = std::fs::read(&docx_target).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("word/document.xml").unwrap(), &mut xml)
+            .unwrap();
+        assert!(xml.contains("Cached export alpha"));
+        app.conversion_jobs.remove(0);
+
+        // Export without OCR is refused and leaves the target untouched.
+        let (mut app2, tab_id2) = synthetic_app_with_tab(1);
+        let refused = temp.path().join("refused.md");
+        assert!(!app2.start_cached_export(0, &[0], TargetFormat::Md, refused.clone()));
+        assert!(!refused.exists());
+        assert!(app2.error_dialog.is_some());
+        app2.error_dialog = None;
+
+        // Subset write errors are reported and clean up the action/job state.
+        let (action, _tx) = running_ocr_action(tab_id2, vec![page_ids[0]]);
+        app2.ocr_action = Some(action);
+        let req = app2.alloc_request_id();
+        app2.pending_writes.insert(
+            req,
+            PendingWrite {
+                tab_id: tab_id2,
+                kind: WriteKind::OcrSubset,
+            },
+        );
+        app2.on_pdf_written(
+            &ctx,
+            req,
+            temp.path().join("subset.pdf"),
+            Err("disk full".to_string()),
+        );
+        assert!(app2.ocr_action.is_none());
+        assert!(app2
+            .error_dialog
+            .clone()
+            .unwrap_or_default()
+            .contains("disk full"));
+        app2.error_dialog = None;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = ConversionJob::new_preparing(
+            99,
+            "test".to_string(),
+            TargetFormat::Docx,
+            temp.path().join("job.docx"),
+            cancel,
+        )
+        .unwrap();
+        let job_id = job.id;
+        app2.conversion_jobs.push(job);
+        let req = app2.alloc_request_id();
+        app2.pending_writes.insert(
+            req,
+            PendingWrite {
+                tab_id: tab_id2,
+                kind: WriteKind::JobSubset { job_id },
+            },
+        );
+        app2.on_pdf_written(
+            &ctx,
+            req,
+            temp.path().join("subset.pdf"),
+            Err("write failed".to_string()),
+        );
+        match &app2.conversion_jobs[0].state {
+            JobState::Failed(message) => assert!(message.contains("write failed")),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let job = ConversionJob::new_preparing(
+            100,
+            "cancel".to_string(),
+            TargetFormat::Docx,
+            temp.path().join("cancel.docx"),
+            cancel,
+        )
+        .unwrap();
+        let job_id = job.id;
+        app2.conversion_jobs.push(job);
+        let req = app2.alloc_request_id();
+        app2.pending_writes.insert(
+            req,
+            PendingWrite {
+                tab_id: tab_id2,
+                kind: WriteKind::JobSubset { job_id },
+            },
+        );
+        app2.on_pdf_written(&ctx, req, temp.path().join("subset.pdf"), Ok(()));
+        assert_eq!(app2.conversion_jobs[1].state, JobState::Cancelled);
+        assert!(app2.error_dialog.is_none());
+        assert!(app.tabs[0].session.ocr_for_page_index(1).is_some());
     }
 }

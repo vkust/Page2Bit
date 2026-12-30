@@ -2,6 +2,8 @@
 //! thumbnails and the PDFium worker.
 
 pub mod cache;
+pub mod jobs;
+pub mod ocr;
 pub mod selection;
 pub mod text_layer;
 pub mod thumbnails;
