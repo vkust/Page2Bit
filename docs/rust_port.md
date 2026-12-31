@@ -78,13 +78,16 @@ workspace: `page2bit-render`, `page2bit-core`, `page2bit-api`, `page2bit-cli`,
   `page2bit`/`build-page2bit.ps1`; `Cargo.lock` без пакетов `tauri*`/`wry`/`webview2*`; README/README.en
   описывают Page2Bit и не содержат старых инструкций; guard в `ci.yml`.
 - Пересборка/приёмка Windows (31.12.2026, GNU, NSIS 3.13, `CARGO_TARGET_DIR=%TEMP%\opencode\p2b-target`,
-  финальный HEAD `3ee73ab` после фикс-волны whole-branch ревью):
-  `packaging/build-page2bit.ps1 -Version 0.1.43` → `Page2Bit-0.1.43-windows-x64.zip` 15 288 907 Б SHA-256
-  `c9df04971db499276032040d729439a1dcd1029f1fb14964b2e7834af622b74f` (ровно 4 файла: `page2bit.exe`
-  36 341 925 Б `cea772c6…`, `pdfium.dll` 7 380 992 Б `d42c452a…`, `LICENSE`, `THIRD_PARTY_LICENSES.txt`),
-  `Page2Bit_0.1.43_x64-setup.exe` 10 626 594 Б SHA-256
-  `31f02fb3b691495bb1fb32e68d111913955899ca38fc3c925e9047edc70fa2c1`. Предыдущие размеры/хэши
-  (`fd6344a0…`/`c66c87bd…`) относятся к сборке до фикс-волны. Фикс-волна: dirty referencing-вкладки
+  HEAD `d8c2d60` после фикса Ctrl+C):
+  `packaging/build-page2bit.ps1 -Version 0.1.43` → `Page2Bit-0.1.43-windows-x64.zip` 15 288 986 Б SHA-256
+  `d22c4798befa8b941ab7b1b48e3b7607c887ab1215f3dfefe41cb1fa3a068433` (ровно 4 файла: `page2bit.exe`
+  36 342 454 Б `1cfbdc8f…`, `pdfium.dll` 7 380 992 Б `d42c452a…`, `LICENSE`, `THIRD_PARTY_LICENSES.txt`),
+  `Page2Bit_0.1.43_x64-setup.exe` 10 630 117 Б SHA-256
+  `da9a5b9a64ddf209e99b42899740e90f4079e13068f2f748d35182ff6bf99789`. Предыдущие размеры/хэши
+  (`31f02fb3…`/`c9df0497…`/`cea772c6…`) относятся к сборке после фикс-волны `3ee73ab` до фикса Ctrl+C.
+  Фикс `d8c2d60`: `egui-winit` превращает Ctrl+C в `egui::Event::Copy` без `Key::C`, из-за чего выделенный
+  текст не копировался; `handle_hotkeys` теперь принимает оба события (`copy_requested`), тест
+  `copy_shortcut_accepts_egui_copy_event_and_key`. Фикс-волна `3ee73ab`: dirty referencing-вкладки
   не перезагружаются молча (предупреждение), OCR переносится по позициям при save-over-source, закрытие
   отменяет/ждёт фоновые задачи и чистит temp, миграция legacy UniDoc работает и в CLI/совместимых
   бинарниках, error-модалка рисуется последней, цели `--convert-to` резервируются, NSIS проверяет
@@ -109,16 +112,21 @@ workspace: `page2bit-render`, `page2bit-core`, `page2bit-api`, `page2bit-cli`,
   `Uninstall\Page2Bit`/`Software\Page2Bit` и все 45 verb'ов удалены, процессов `page2bit` нет, legacy
   `%LOCALAPPDATA%\PdfToAll` не тронут (0 отличий).
 - Тесты: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` —
-  чисто; `cargo test --locked --workspace -j 1` — **244 passed** (флейк `api_end_to_end` при `-j 4` —
+  чисто; `cargo test --locked --workspace -j 1` — **245 passed** (+ тест Ctrl+C; флейк `api_end_to_end` при `-j 4` —
   старый снимок temp-каталогов параллельных test-бинарников; изолированно проходит); Python `pytest -q` —
   **233 passed, 5 skipped** (238 collected; удалено 11 старых JS-UI/UI-wiring тестов);
   `ruff` чистый; `python packaging/version.py --check --tag 0.1.43` → `version ok: 0.1.43`;
   `tests/test_page2bit_packaging.py` — 8 passed.
-- Интерактивные GUI-сценарии Task 12 (кнопки, установка пака из UI, OCR-диалоги, сохранение и т.п.) остаются
-  ручными и не выполнялись. Headless-скриншотами дополнительно подтверждены окно/вкладки/миниатюры,
-  рендер `plan.pdf` и `desktop.png`, модалка результата `--convert-to md` через IPC, баннер и явный
-  диалог установки UniDoc при пустом `PAGE2BIT_UNIDOC_DIR`, штатное закрытие и очистка `instance.json`
-  (см. `docs/page2bit.md`).
+- Ручная headed-приёмка установленного release (31.12.2026): проверены зум/поворот/страницы/темы/миниатюры,
+  операции страниц (удалить/undo/redo/поворот/дублировать/добавить PDF/извлечь PDF), dirty-диалоги, Save/Save As,
+  выделение текста и Ctrl+C (фикс `d8c2d60`), Ctrl+F-поиск, экспорт текста, панель «Текст» с OCR и поиском,
+  область (копировать/PNG/OCR с модалкой результата), установка UniDoc 0.2.8 из UI с реальной загрузкой,
+  конвертация выбранных страниц в Markdown и экспорт страниц в PNG, single-instance второй запуск и прокрутка
+  370-стр. `Mir_Arktici_V-2.pdf`, реальные Explorer-verb'ы через Shell COM («Открыть в Page2Bit» и
+  «Конвертировать в MD (Page2Bit)»), `integrate status`/45 verb'ов. Единственный сбой окружения: печать через
+  `ShellExecuteW("print")` вернула code 31/OS error 1155 на машине с YandexPDF без print-verb — приложение
+  показало понятную модалку ошибки и очистило temp. Подробности и скриншоты — `docs/page2bit.md`
+  (`%TEMP%\opencode\ui-accept\`).
 
 **Исторические разделы ниже** (Tasks 1–11, старые отчёты про Tauri/WebView2/`desktop/` и JS-фронтенд)
 описывают уже удалённую оболочку и оставлены только как история.

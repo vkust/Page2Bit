@@ -57,15 +57,18 @@ PdfToAll. Читай целиком перед первой правкой: зд
     установщике, `version.py`, release.yml, `Cargo.lock`, README и наличии guard в CI); обновлены
     `README.md`/`README.en.md`, `AGENTS.md`, `docs/rust_port.md`, `docs/footprint.md`, `docs/licensing.md`,
     `docs/page2bit.md`, `packaging/WINDOWS-README.txt`.
-- **Приёмка Task 13 (Windows 11, 31.12.2026; финальный HEAD `3ee73ab` после фикс-волны whole-branch ревью):**
+- **Приёмка Task 13 (Windows 11, 31.12.2026; финальный HEAD `d8c2d60` после фикса Ctrl+C):**
   пересборка
   `powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis "$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe"`
-  (GNU, `CARGO_TARGET_DIR=%TEMP%\opencode\p2b-target`) → `Page2Bit-0.1.43-windows-x64.zip` **15 288 907 Б**
-  SHA-256 `c9df04971db499276032040d729439a1dcd1029f1fb14964b2e7834af622b74f` (ровно 4 файла: `page2bit.exe`
-  36 341 925 Б `cea772c6…`, `pdfium.dll` 7 380 992 Б `d42c452a…`, `LICENSE` 1 099 Б,
-  `THIRD_PARTY_LICENSES.txt` 432 236 Б), `Page2Bit_0.1.43_x64-setup.exe` **10 626 594 Б** SHA-256
-  `31f02fb3b691495bb1fb32e68d111913955899ca38fc3c925e9047edc70fa2c1` (сборка до фикс-волны:
-  `fd6344a0…`/`c66c87bd…`). Фикс-волна `3ee73ab`: dirty referencing-вкладки не перезагружаются молча,
+  (GNU, `CARGO_TARGET_DIR=%TEMP%\opencode\p2b-target`) → `Page2Bit-0.1.43-windows-x64.zip` **15 288 986 Б**
+  SHA-256 `d22c4798befa8b941ab7b1b48e3b7607c887ab1215f3dfefe41cb1fa3a068433` (ровно 4 файла: `page2bit.exe`
+  36 342 454 Б `1cfbdc8f…`, `pdfium.dll` 7 380 992 Б `d42c452a…`, `LICENSE` 1 099 Б,
+  `THIRD_PARTY_LICENSES.txt` 432 236 Б), `Page2Bit_0.1.43_x64-setup.exe` **10 630 117 Б** SHA-256
+  `da9a5b9a64ddf209e99b42899740e90f4079e13068f2f748d35182ff6bf99789` (предыдущая сборка до фикса Ctrl+C:
+  `31f02fb3…`/`c9df0497…`/`cea772c6…`). Фикс Ctrl+C `d8c2d60`: `egui-winit` превращает Ctrl+C в
+  `egui::Event::Copy` без `Key::C`, поэтому `handle_hotkeys` теперь принимает оба события (`copy_requested`),
+  тест `copy_shortcut_accepts_egui_copy_event_and_key`. Фикс-волна `3ee73ab`: dirty referencing-вкладки
+  не перезагружаются молча,
   OCR переносится по позициям при save-over-source, закрытие отменяет/ждёт фоновые задачи и чистит temp,
   миграция legacy UniDoc работает в CLI/совместимых бинарниках, error-модалка поверх остальных,
   резервирование целей `--convert-to`, проверка `ExecWait`/удаление `%LOCALAPPDATA%\Page2Bit` в NSIS,
@@ -85,14 +88,18 @@ PdfToAll. Читай целиком перед первой правкой: зд
   (`quarterly-review.md` 2 868 Б). `%LOCALAPPDATA%\Page2Bit\uninstall.exe /S` → exit 0: каталог, ярлык, ключи
   `Uninstall\Page2Bit`/`Software\Page2Bit` и все 45 verb'ов удалены, процессов `page2bit` нет, legacy
   `%LOCALAPPDATA%\PdfToAll` не тронут. Тесты: `cargo fmt --all -- --check`, `cargo clippy --locked
-  --workspace --all-targets -- -D warnings` чисто; `cargo test --locked --workspace -j 1` — **244 passed**
-  (флейк `api_end_to_end` при `-j 4` — старый снимок temp-каталогов; изолированно проходит);
+  --workspace --all-targets -- -D warnings` чисто; `cargo test --locked --workspace -j 1` — **245 passed**
+  (+ тест Ctrl+C; флейк `api_end_to_end` при `-j 4` — старый снимок temp-каталогов; изолированно проходит);
   Python `pytest -q` — **233 passed, 5 skipped** (238 collected; удалено 11 старых JS-UI тестов);
   `ruff check src tests packaging` чисто; `python packaging/version.py --check --tag 0.1.43` → `version ok:
-  0.1.43`; `tests/test_page2bit_packaging.py` — 8 passed. Интерактивные GUI-сценарии Task 12 (кнопки,
-  установка пака из UI, OCR-диалоги, сохранение и т.п.) остаются ручными и не перепроверялись;
-  headless-скриншотами дополнительно подтверждены рендер `quarterly-review.pdf`/`plan.pdf`/`desktop.png`,
-  модалка `--convert-to md`, баннер и явный диалог установки UniDoc (см. `docs/page2bit.md`).
+  0.1.43`; `tests/test_page2bit_packaging.py` — 8 passed. **Ручная headed-приёмка 31.12.2026** установленного
+  release: зум/поворот/страницы/темы, удалить/undo/redo/поворот/дублировать/добавить PDF/извлечь PDF,
+  dirty-диалоги, Save/Save As, выделение и Ctrl+C (live фикс), Ctrl+F, экспорт текста, панель «Текст» (OCR,
+  копирование, поиск), область (копировать/PNG/OCR-модалка), установка UniDoc 0.2.8 из UI с реальной загрузкой,
+  конвертация в MD и экспорт страниц в PNG, single-instance и прокрутка 370-стр. Mir, реальные Explorer-verb'ы
+  через Shell COM (открытие и конвертация в MD), `integrate status`/45 verb'ов. Остаток окружения: печать
+  `ShellExecuteW("print")` на машине приёмки дала code 31/OS error 1155 (YandexPDF без print-verb), приложение
+  показало модалку ошибки и очистило temp. Подробности — `docs/page2bit.md`; скриншоты — `%TEMP%\opencode\ui-accept\`.
 - **Команды (актуальные, без `desktop/`):**
   ```powershell
   $env:Path = "$env:USERPROFILE\.cargo\bin;<mingw64>\bin;$env:Path"   # GNU-тулчейн + WinLibs

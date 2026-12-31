@@ -318,13 +318,17 @@ Single-instance и `--convert-to`:
 
 ### Что НЕ проверено вручную/интерактивно
 
+**Обновление 31.12.2026:** ручная headed-приёмка выполнена (см. раздел «Ручная интерактивная приёмка»
+ниже); перечисленные сценарии закрыты, кроме отмеченных там остатков (в частности, успешная печать на этой
+машине не прошла из-за отсутствия print-verb у YandexPDF).
+
 Headless-автоматизация GUI ограничена: окно egui не отдаёт дочерние элементы в accessibility-дерево
 (`agent-desktop snapshot` видит только нативную рамку окна), а headless `mouse-click` по координатам
 окна отклоняется (`ACTION_NOT_SUPPORTED: Nothing at that point of the window can be pressed`) —
 клики требуют headed-режима/реального пользователя. Поэтому скриншотами подтверждены только
 рендеринг `quarterly-review.pdf` (3 стр.), `Mir_Arktici_V-2.pdf` (370 стр.), баннер отсутствия
 UniDoc, диалог отсутствия PDFium и две вкладки после single-instance handoff. **Не выполнялись
-интерактивно** (остаются для ручной проверки):
+интерактивно на момент Task 12** (закрыто ручной headed-приёмкой 31.12.2026 — см. раздел ниже):
 
 - клик «Установить UniDoc…» → подтверждение → реальная загрузка с GitHub, SHA-проверка, `VERSION=0.2.8`,
   «Continue» → OCR завершается, текст в панели; отмена второго OCR и отсутствие оставшихся
@@ -387,14 +391,14 @@ powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis <NSIS-3.
 
 | Файл (`dist/page2bit/`) | Размер | SHA-256 |
 |---|---|---|
-| `Page2Bit-0.1.43-windows-x64.zip` | 15 288 907 Б | `c9df04971db499276032040d729439a1dcd1029f1fb14964b2e7834af622b74f` |
-| `Page2Bit_0.1.43_x64-setup.exe` | 10 626 594 Б | `31f02fb3b691495bb1fb32e68d111913955899ca38fc3c925e9047edc70fa2c1` |
-| `stage/page2bit.exe` | 36 341 925 Б | `cea772c6732e4f2722f454a5856c31303fcc28a9203b502d9a30c0b882e5a221` |
+| `Page2Bit-0.1.43-windows-x64.zip` | 15 288 986 Б | `d22c4798befa8b941ab7b1b48e3b7607c887ab1215f3dfefe41cb1fa3a068433` |
+| `Page2Bit_0.1.43_x64-setup.exe` | 10 630 117 Б | `da9a5b9a64ddf209e99b42899740e90f4079e13068f2f748d35182ff6bf99789` |
+| `stage/page2bit.exe` | 36 342 454 Б | `1cfbdc8f52d8d7e9ea584ae34723359dd3e37ec2e5c496d4607ae2ebdfd830af` |
 | `stage/pdfium.dll` | 7 380 992 Б | `d42c452a4cf8ca19a87e9c659d4e05035be742c21696ac13431cf73ac1bbf14b` |
 | `stage/LICENSE` | 1 099 Б | `97084bcf72912f319d0676f46f3089af3f4b0c12bd000746643c28d0744082e9` |
 | `stage/THIRD_PARTY_LICENSES.txt` | 432 236 Б | `6fd22b66b3031f1594f8c5fbb11eb7ae787d3e248cf16a6814929baa806c3e59` |
 
-- Portable zip содержит ровно 4 записи в корне: `LICENSE` 1 099 Б, `page2bit.exe` 36 341 925 Б,
+- Portable zip содержит ровно 4 записи в корне: `LICENSE` 1 099 Б, `page2bit.exe` 36 342 454 Б,
   `pdfium.dll` 7 380 992 Б, `THIRD_PARTY_LICENSES.txt` 432 236 Б.
 - `cargo tree --locked --workspace | Select-String 'tauri|wry|webview2'` — пусто.
 - PE-импорты `stage/page2bit.exe` (`objdump -p … | Select-String 'DLL Name'`, GNU-сборка): 40 записей,
@@ -410,7 +414,7 @@ powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis <NSIS-3.
 **Чистая установка и запуск финальной сборки** (перед установкой `%LOCALAPPDATA%\Page2Bit` отсутствовал,
 старый `%LOCALAPPDATA%\PdfToAll` с UniDoc 0.2.8 не изменялся):
 
-- `Page2Bit_0.1.43_x64-setup.exe /S` → exit 0; установлены `page2bit.exe` (`cea772c6…`), `pdfium.dll`
+- `Page2Bit_0.1.43_x64-setup.exe /S` → exit 0; установлены `page2bit.exe` (`1cfbdc8f…`), `pdfium.dll`
   (`d42c452a…`), `LICENSE` (`97084bcf…`), `THIRD_PARTY_LICENSES.txt` (`6fd22b66…`), `uninstall.exe`
   53 547 Б (`4b312c6b…`); ярлык `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Page2Bit.lnk`; ключ
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Page2Bit` (`DisplayVersion=0.1.43`,
@@ -435,10 +439,11 @@ powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis <NSIS-3.
 Legacy `%LOCALAPPDATA%\PdfToAll\unidoc` не изменён (0 отличий SHA-256 по 19 файлам); новых WebView2-процессов
 не осталось. Временные каталоги конвертации удалены.
 
-**Итоговые проверки (31.12.2026, после финальной фикс-волны `3ee73ab`):** `cargo fmt --all -- --check`,
+**Итоговые проверки (31.12.2026, после финальной фикс-волны `3ee73ab` и фикса Ctrl+C `d8c2d60`):** `cargo fmt --all -- --check`,
 `cargo clippy --locked --workspace --all-targets -- -D warnings` — чисто; `cargo test --locked --workspace -j 1`
-— **244 passed** (флейк `api_end_to_end` при `-j 4` — старый снимок temp-каталогов параллельных test-бинарников,
-изолированно и с `-j 1` проходит); Python `pytest -q` — **233 passed, 5 skipped** (238 collected);
+— **245 passed** (+ тест `copy_shortcut_accepts_egui_copy_event_and_key`; флейк `api_end_to_end` при `-j 4` —
+старый снимок temp-каталогов параллельных test-бинарников, изолированно и с `-j 1` проходит); Python
+`pytest -q` — **233 passed, 5 skipped** (238 collected);
 `ruff check src tests packaging` чистый; `packaging/version.py --check --tag 0.1.43` → `version ok: 0.1.43`;
 `tests/test_page2bit_packaging.py` — 8 passed.
 
@@ -466,9 +471,54 @@ error-модалка поверх остальных диалогов, резе�
 контекстное меню Explorer, печать, ручной запуск установки пака кнопкой) по-прежнему не выполнялись:
 egui не отдаёт дочерние элементы в accessibility-дерево, а headless-ввод по координатам окна отклоняется.
 
-**Не выполнялось в Task 13/фикс-волне:** интерактивные GUI-сценарии из списка Task 12 (кнопки, загрузка
+**Ручная интерактивная приёмка (headed, Windows 11, 31.12.2026):** установленный release `0.1.43`
+(пересборка с фиксом `d8c2d60`), реальные клики/клавиатура через `agent-desktop --headed`; скриншоты —
+`%TEMP%\opencode\ui-accept\*.png` (`99`, `101`, `110`–`113`, `116`, `121`–`143`, `145`–`149` и др.).
+Найден и исправлен баг: Ctrl+C не копировал выделенный текст, потому что `egui-winit` превращает Ctrl+C в
+`egui::Event::Copy` и не отдаёт `Key::C`; теперь `handle_hotkeys` обрабатывает оба события через
+`copy_requested`, добавлен регрессионный тест `copy_shortcut_accepts_egui_copy_event_and_key`; live на release:
+выделение «Quarterly Operations Review» → Ctrl+C → буфер обмена совпал посимвольно.
+
+Подтверждено вживую:
+
+- **Просмотр и страницы:** зум ±, «По ширине» (134%), «Вся страница» (64%), 100%, 90%, поворот вида
+  влево/вправо (fit 95%), переход страниц (PageDown/кнопки), тёмная/светлая тема, миниатюры, поворот
+  страницы, удалить/undo/redo (3→2→3), дублирование (3→4, `*` у вкладки), добавление PDF (→7 стр., выбрано 3),
+  извлечение выбранной страницы в PDF (1 стр., 1797 Б, текст «4. Outlook»), диалог закрытия dirty-вкладки
+  (`Ctrl+W`: Сохранить/Не сохранять/Отмена) и dirty-окна при закрытии; Save/Save As через нативные диалоги.
+- **Область:** drag-рамка; «Копировать изображение» → bitmap 484×150 в буфере; «Сохранить PNG…» → диалог
+  DPI (144) → файл 520×162 RGBA; «Распознать (OCR)…» → модалка «Результат OCR области» с текстом и кнопками
+  «Копировать / Сохранить MD… / Сохранить DOCX… / Закрыть».
+- **Текст и OCR:** Ctrl+F `Highlights` → `1/1`, переход и подсветка; drag-выделение текста; «Экспортировать
+  текст…» → `.txt` (`pending signat`); панель «Текст»: OCR стр. 1 и стр. 2, «Копировать» (635 символов),
+  поиск `Outlook` по распознанному тексту (находит стр. 2 и стр. 3 после дублирования — OCR-кэш переносится);
+  «Распознать» → модалка «Что распознать?» (выбранные/текущая) → OCR выбранной стр. 2 завершился, текст
+  появился в панели.
+- **Установка UniDoc из UI:** при пустом `PAGE2BIT_UNIDOC_DIR` баннер → клик → диалог подтверждения →
+  «Установить» → реальная загрузка с GitHub, `VERSION=0.2.8`, модалка установки; после неё OCR и конвертация
+  работают.
+- **Конвертация/экспорт:** «Конвертировать» → «В Markdown» для 3 выбранных страниц → `.md` 2 868 Б, модалка
+  «Готово: <путь>» с кнопками «Открыть файл/Показать в папке/Закрыть»; «Экспортировать страницы в
+  изображения…» (PNG/JPEG, DPI 144, выбор папки, шаблон `{name}-page-{n}`) → 3 PNG (223 594/105 486/66 804 Б).
+- **Explorer/контекстное меню:** `integrate status` → `installed`, 45 verb'ов для 9 расширений; через
+  Shell COM `ParseName(...).Verbs()` вызваны реальные команды «Открыть в Page2Bit» (открылось окно с PDF) и
+  «Конвертировать в MD (Page2Bit)» (создан `ctx-test.md` 2 868 Б, показана модалка готовности).
+- **Single-instance и 370-стр. PDF:** второй запуск `page2bit.exe Mir_Arktici_V-2.pdf` завершился exit 0,
+  PDF открылся второй вкладкой в уже работающем окне; 370 стр. листаются колесом, счётчик «из 370».
+- **Печать:** «Печать…» материализовала временный `page2bit-print-*/print.pdf` и вызвала `ShellExecuteW("print")`;
+  на машине приёмки `.pdf` ассоциирован с YandexPDF без print-verb (`HKCR\SystemFileAssociations\.pdf\shell\print`
+  отсутствует), поэтому Windows вернула code 31 / OS error 1155 — приложение показало модалку ошибки с путём и
+  кодом, temp очищен. Успешная передача в системную печать на машине с print-capable PDF-обработчиком не
+  проверялась (ограничение окружения).
+- **Ошибки сохранения:** запись в `C:\Windows\System32` заблокировал сам нативный диалог Windows; прикладные
+  ошибки записи покрыты автотестами.
+- **Не проверялись вручную:** отмена длительного OCR на середине; вставка изображения через UI (PDF-вставка
+  проверена, изображения — автотестами); реальный правый клик мышью в Explorer (verb'ы вызваны через Shell
+  COM); фактическая печать на принтере (см. выше).
+
+**Не выполнялось в Task 13/фикс-волне:** интерактивные GUI-сценарии Task 12 (кнопки, загрузка
 UniDoc-пака из UI, OCR-диалоги, сохранение/ошибки, контекстное меню кликом в Explorer, прокрутка) — они
-остаются ручными.
+были выполнены вручную 31.12.2026 (см. раздел выше), кроме явно перечисленных остатков.
 
 ## Проверка
 
