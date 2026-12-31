@@ -1041,13 +1041,9 @@ Python CLI/API (`src/pdftoall`, локальный HTTP-сервис FastAPI) + 
 стороны — см. `docs/licensing.md`.
 
 Репозиторий: https://github.com/vkust/Page2Bit (публичный). Ветка `main`, релизы по тегам `v*`.
-Текущая версия `0.1.43` (UniDoc 0.2.8); релиз v0.1.36 опубликован с `.deb` (63 705 614 Б), `.rpm` (63 803 469 Б),
-`.tar.gz` (62 504 706 Б), windows `.zip` (47 249 212 Б), `PdfToAll_0.1.36_x64-setup.exe` (48 930 906 Б),
-`PdfToAll_0.1.36_x64_en-US.msi` (50 163 712 Б), `SHA256SUMS.txt` (579 Б) и
-**OCR engine pack 1.0.13** (`pdftoall-engines-1.0.13-windows-x64.zip`, 1 812 667 435 Б, SHA-256
-`c4c804428ac04099b440e5e224f96d1c9173dbc1af1049584a8a6940e644b36c`, workflow `engine-pack.yml` run
-`51772334712`); в паке version 1.0.13 и код `pdftoall 0.1.36` с обновлёнными рендерерами. Предыдущие релизы
-v0.1.35 (pack 1.0.12, UniDoc 0.2.2), v0.1.34 (pack 1.0.11, UniDoc 0.2.1) и более старые остаются в истории.
+Текущая версия `0.2.0` (UniDoc 0.2.8); релиз `v0.2.0` опубликован с `Page2Bit_0.2.0_x64-setup.exe`
+(7 662 252 Б, SHA-256 `59b5daa3…`), `Page2Bit-0.2.0-windows-x64.zip` (10 857 318 Б, `496c39b5…`),
+Linux `.deb`/`.rpm`/`.tar.gz`, Windows CLI zip и `SHA256SUMS.txt`; предыдущие релизы v0.1.x — история.
 
 ## Как устроено (и почему именно так)
 
