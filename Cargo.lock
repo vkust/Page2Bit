@@ -1963,7 +1963,7 @@ dependencies = [
 
 [[package]]
 name = "page2bit-api"
-version = "0.1.43"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "page2bit-cli"
-version = "0.1.43"
+version = "0.2.0"
 dependencies = [
  "image",
  "page2bit-api",
@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "page2bit-core"
-version = "0.1.43"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -2009,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "page2bit-platform"
-version = "0.1.43"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -2020,7 +2020,7 @@ dependencies = [
 
 [[package]]
 name = "page2bit-render"
-version = "0.1.43"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "png",
@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "page2bit-viewer"
-version = "0.1.43"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "eframe",

@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "benchmarks" / "public_corpus.json"
 DEFAULT_OUT = ROOT / "benchmarks" / "public_corpus"
-USER_AGENT = "PdfToAll-benchmark/0.1 (+https://github.com/vkust/PdfToAll)"
+USER_AGENT = "PdfToAll-benchmark/0.1 (+https://github.com/vkust/Page2Bit)"
 
 
 def sha256_file(path: Path) -> str:

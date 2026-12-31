@@ -1,7 +1,7 @@
 ; Page2Bit per-user Windows installer (NSIS 3, Unicode).
 ;
 ; Built by packaging/build-page2bit.ps1:
-;   makensis -DVERSION=0.1.43 -DSTAGE=<staged dir> -DOUTFILE=<setup.exe> packaging/page2bit.nsi
+;   makensis -DVERSION=0.2.0 -DSTAGE=<staged dir> -DOUTFILE=<setup.exe> packaging/page2bit.nsi
 ;
 ; Installs into %LOCALAPPDATA%\Page2Bit without administrator rights, registers
 ; per-user context-menu verbs through `page2bit.exe integrate install`, and
@@ -9,7 +9,7 @@
 ; uninstall. It never touches %LOCALAPPDATA%\PdfToAll.
 
 !ifndef VERSION
-  !error "VERSION must be defined (-DVERSION=0.1.43)"
+  !error "VERSION must be defined (-DVERSION=0.2.0)"
 !endif
 !ifndef STAGE
   !error "STAGE must be defined (-DSTAGE=<staged files dir>)"

@@ -18,8 +18,9 @@ fn version_prints_page2bit_name_and_version() {
         output.status
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected = format!("page2bit {}", env!("CARGO_PKG_VERSION"));
     assert!(
-        stdout.starts_with("page2bit 0.1.43"),
+        stdout.starts_with(&expected),
         "unexpected version output: {stdout:?}"
     );
 }

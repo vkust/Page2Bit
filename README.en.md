@@ -1,6 +1,6 @@
-# PdfToAll
+# Page2Bit
 
-[![ci](https://github.com/vkust/PdfToAll/actions/workflows/ci.yml/badge.svg)](https://github.com/vkust/PdfToAll/actions/workflows/ci.yml)
+[![ci](https://github.com/vkust/Page2Bit/actions/workflows/ci.yml/badge.svg)](https://github.com/vkust/Page2Bit/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 PDF & images → **DOCX · XLSX · PPTX · Markdown**, converted **on your machine**. No uploads, no accounts, no per-file limits.
@@ -23,9 +23,11 @@ DOCX/XLSX/PPTX/MD renderers; the Rust port (`crates/page2bit-*`) carries the cor
 Page2Bit viewer. Design/plan: `docs/superpowers/specs/2026-12-27-single-engine-quality-design.md`,
 `docs/superpowers/plans/2026-12-27-*.md`.
 
-**Status:** v0.1.43 — native Page2Bit viewer (Windows 10/11 x64) and the compatible Python CLI/API; single
+**Status:** v0.2.0 — native Page2Bit viewer (Windows 10/11 x64) and the compatible Python CLI/API; single
 UniDoc 0.2.8 engine; the old Tauri/WebView2 shell is removed and the release workflow builds
-`Page2Bit_0.1.43_x64-setup.exe` and `Page2Bit-0.1.43-windows-x64.zip`. Versions 0.1.36–0.1.43 improved
+`Page2Bit_0.2.0_x64-setup.exe` and `Page2Bit-0.2.0-windows-x64.zip`. In v0.2.0 the repository was renamed to
+Page2Bit, the Rust-port branch was merged into `main`, and Ctrl+C copying of selected text was fixed.
+Versions 0.1.36–0.1.43 improved
 DOCX/OCR quality: OCR scan backgrounds preserve the blue stamp, handwritten signatures and horizontal rules
 (including those crossing text) as a transparent behindDoc layer behind editable text in flow and layout DOCX;
 flow DOCX anchors lines to the source baseline and leading, uses real PDF word x-positions (uneven
@@ -65,24 +67,24 @@ pdftoall engines                               # what is installed
 
 ## Install from releases
 
-Prebuilt artifacts live in [Releases](https://github.com/vkust/PdfToAll/releases); the binary is
+Prebuilt artifacts live in [Releases](https://github.com/vkust/Page2Bit/releases); the binary is
 self-contained, no Python required.
 
 ```bash
 # Debian / Ubuntu
-sudo dpkg -i pdftoall_0.1.43_amd64.deb
+sudo dpkg -i pdftoall_0.2.0_amd64.deb
 
 # Fedora / RHEL / openSUSE
-sudo rpm -i pdftoall-0.1.43-1.x86_64.rpm
+sudo rpm -i pdftoall-0.2.0-1.x86_64.rpm
 
 # any Linux without a package manager
-tar -xzf pdftoall-0.1.43-linux-x86_64.tar.gz && ./pdftoall/pdftoall --version
+tar -xzf pdftoall-0.2.0-linux-x86_64.tar.gz && ./pdftoall/pdftoall --version
 ```
 
-Windows: unzip `pdftoall-0.1.43-windows-x64.zip` and run `pdftoall.exe` — no installation step (includes
+Windows: unzip `pdftoall-0.2.0-windows-x64.zip` and run `pdftoall.exe` — no installation step (includes
 `pdftoall.exe serve` for the local API and `THIRD_PARTY_LICENSES.txt`). Native Page2Bit viewer: the
-`Page2Bit_0.1.43_x64-setup.exe` per-user NSIS installer (no admin rights) and the portable
-`Page2Bit-0.1.43-windows-x64.zip` (`page2bit.exe`, `pdfium.dll`, `LICENSE`, `THIRD_PARTY_LICENSES.txt`).
+`Page2Bit_0.2.0_x64-setup.exe` per-user NSIS installer (no admin rights) and the portable
+`Page2Bit-0.2.0-windows-x64.zip` (`page2bit.exe`, `pdfium.dll`, `LICENSE`, `THIRD_PARTY_LICENSES.txt`).
 Builds are not code-signed yet: expect a SmartScreen prompt and an rpm GPG warning.
 Checksums are published as `SHA256SUMS.txt` next to the files.
 
@@ -197,9 +199,9 @@ Node.js.
   bundled and licenses are in `THIRD_PARTY_LICENSES.txt`.
 
 ```powershell
-powershell -File packaging\build-page2bit.ps1 -Version 0.1.43
-# -> dist\page2bit\Page2Bit_0.1.43_x64-setup.exe  (NSIS, installs into %LOCALAPPDATA%\Page2Bit)
-# -> dist\page2bit\Page2Bit-0.1.43-windows-x64.zip (portable: page2bit.exe, pdfium.dll, LICENSE, THIRD_PARTY_LICENSES.txt)
+powershell -File packaging\build-page2bit.ps1 -Version 0.2.0
+# -> dist\page2bit\Page2Bit_0.2.0_x64-setup.exe  (NSIS, installs into %LOCALAPPDATA%\Page2Bit)
+# -> dist\page2bit\Page2Bit-0.2.0-windows-x64.zip (portable: page2bit.exe, pdfium.dll, LICENSE, THIRD_PARTY_LICENSES.txt)
 ```
 
 Requirements: Windows 10/11 x64; Node.js/WebView2/Tauri are not needed (Rust and NSIS are only

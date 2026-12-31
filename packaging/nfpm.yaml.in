@@ -7,7 +7,7 @@ section: utils
 priority: optional
 maintainer: PdfToAll contributors <bender@users.noreply.github.com>
 vendor: PdfToAll
-homepage: https://github.com/vkust/PdfToAll
+homepage: https://github.com/vkust/Page2Bit
 license: MIT
 description: |
   Convert PDF into DOCX, XLSX and PPTX locally.
@@ -42,4 +42,4 @@ rpm:
 deb:
   compression: gzip
   fields:
-    Bugs: https://github.com/vkust/PdfToAll/issues
+    Bugs: https://github.com/vkust/Page2Bit/issues

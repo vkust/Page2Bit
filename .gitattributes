@@ -7,3 +7,6 @@
 *.ico binary
 *.exe binary
 *.msi binary
+
+# Markdown parity fixtures are compared verbatim via include_str!; keep LF everywhere.
+crates/page2bit-render/tests/fixtures/*.md text eol=lf

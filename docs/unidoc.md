@@ -209,7 +209,7 @@ dev-сборке) или платформа не Windows, кнопка уста�
    `ENGINE_PACK_URL` → `v0.1.32/pdftoall-engines-1.0.9-windows-x64.zip`.
 2. **Engine pack 1.0.9 опубликован:** workflow `engine-pack.yml` (run `51544525836`, `tag=v0.1.32`,
    `version=1.0.9`) собрал и приложил к релизу `v0.1.32`:
-   `https://github.com/vkust/PdfToAll/releases/download/v0.1.32/pdftoall-engines-1.0.9-windows-x64.zip`
+   `https://github.com/vkust/Page2Bit/releases/download/v0.1.32/pdftoall-engines-1.0.9-windows-x64.zip`
    — **1 812 621 609 Б**, SHA-256
    `625c6b92c61210b3ea545d65895d0bab4ab4774e097935c9876adc1b8b539bc6`
    (`.sha256`, 106 Б). Range-проверка удалённого ZIP подтвердила внутри

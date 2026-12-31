@@ -1,9 +1,9 @@
 # Build and package Page2Bit for Windows x64.
 #
-#   powershell -File packaging\build-page2bit.ps1 -Version 0.1.43
-#   powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis C:\path\to\makensis.exe
-#   powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Triple x86_64-pc-windows-gnu
-#   powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -OutputRoot "$env:TEMP\page2bit-out"
+#   powershell -File packaging\build-page2bit.ps1 -Version 0.2.0
+#   powershell -File packaging\build-page2bit.ps1 -Version 0.2.0 -Makensis C:\path\to\makensis.exe
+#   powershell -File packaging\build-page2bit.ps1 -Version 0.2.0 -Triple x86_64-pc-windows-gnu
+#   powershell -File packaging\build-page2bit.ps1 -Version 0.2.0 -OutputRoot "$env:TEMP\page2bit-out"
 #
 # Produces into -OutputRoot (default: dist\page2bit\):
 #   Page2Bit-<ver>-windows-x64.zip        portable archive (4 files at zip root)
@@ -23,7 +23,7 @@ $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $root
 
 if (-not $Version) {
-    throw "Version is required: -Version 0.1.43"
+    throw "Version is required: -Version 0.2.0"
 }
 if (-not $OutputRoot) { $OutputRoot = Join-Path $root "dist\page2bit" }
 $OutputRoot = (Resolve-Path -LiteralPath (New-Item -ItemType Directory -Force -Path $OutputRoot)).Path

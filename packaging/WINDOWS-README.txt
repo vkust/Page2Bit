@@ -36,4 +36,4 @@ support `-e native` without UniDoc.
 
 Everything runs locally: no network access, no uploads, no telemetry.
 
-Source and issues: https://github.com/vkust/PdfToAll
+Source and issues: https://github.com/vkust/Page2Bit

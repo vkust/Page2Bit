@@ -61,12 +61,12 @@ jobs:
           nfpm --version
       - name: Build Linux packages
         run: |
-          bash packaging/build-linux.sh 0.1.43
+          bash packaging/build-linux.sh 0.2.0
           ls -l dist/packages
-          test -s dist/packages/pdftoall_0.1.43_amd64.deb
-          test -s dist/packages/pdftoall-0.1.43-1.x86_64.rpm
-          test -s dist/packages/pdftoall-0.1.43-linux-x86_64.tar.gz
-          dpkg-deb -c dist/packages/pdftoall_0.1.43_amd64.deb | grep -q 'usr/lib/pdftoall/pdftoall'
+          test -s dist/packages/pdftoall_0.2.0_amd64.deb
+          test -s dist/packages/pdftoall-0.2.0-1.x86_64.rpm
+          test -s dist/packages/pdftoall-0.2.0-linux-x86_64.tar.gz
+          dpkg-deb -c dist/packages/pdftoall_0.2.0_amd64.deb | grep -q 'usr/lib/pdftoall/pdftoall'
 
   # Experimental and non-blocking: LibreOffice's PDF import filter depends on the
   # distro build, so a red run here reports the environment, not our code.

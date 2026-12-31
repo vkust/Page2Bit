@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the native Rust Linux binary and packages (.deb, .rpm, .tar.gz).
 #
-#   NFPM=/usr/local/bin/nfpm packaging/build-linux.sh 0.1.43
+#   NFPM=/usr/local/bin/nfpm packaging/build-linux.sh 0.2.0
 #
 # Requires Rust (cargo/rustc), Python 3 (license collector/nfpm render) and nfpm.
 # PDFTOALL_DIST_DIR / PDFTOALL_BUILD_DIR override output locations (default: inside repo).

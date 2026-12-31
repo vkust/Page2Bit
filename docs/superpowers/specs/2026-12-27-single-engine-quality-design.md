@@ -2,7 +2,7 @@
 
 Дата: 2026-12-27
 Статус: реализовано в ветках PdfToAll single-engine-unidoc-quality и UniDoc ix/quality-plan-2026-12-27 (см. AGENTS.md, 27.12.2026)
-Репозитории: `vkust/PdfToAll` (PdfToAll) и `vkust/unidoc-engine` (UniDoc, MIT)
+Репозитории: `vkust/Page2Bit` (PdfToAll) и `vkust/unidoc-engine` (UniDoc, MIT)
 
 ## 1. Задача
 

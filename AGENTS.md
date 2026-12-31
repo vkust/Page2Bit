@@ -108,14 +108,27 @@ PdfToAll. Читай целиком перед первой правкой: зд
   cargo clippy --locked --workspace --all-targets -- -D warnings
   cargo test --locked --workspace
   cargo build --release --locked -p page2bit-viewer --bin page2bit
-  powershell -File packaging\build-page2bit.ps1 -Version 0.1.43 -Makensis <makensis.exe>
+  powershell -File packaging\build-page2bit.ps1 -Version 0.2.0 -Makensis <makensis.exe>
   # Python-эталон/CLI (в этом worktree venv .pth может указывать на другой checkout —
   # проверяйте pdftoall.__file__ или задавайте PYTHONPATH=<worktree>\src):
   $env:PYTHONPATH = (Join-Path $PWD 'src')
   & "$env:USERPROFILE\.venvs\pdftoall\Scripts\python.exe" -m pytest -q
   & "$env:USERPROFILE\.venvs\pdftoall\Scripts\python.exe" -m ruff check src tests packaging
-  & "$env:USERPROFILE\.venvs\pdftoall\Scripts\python.exe" packaging\version.py --check --tag 0.1.43
+  & "$env:USERPROFILE\.venvs\pdftoall\Scripts\python.exe" packaging\version.py --check --tag 0.2.0
   ```
+
+## 31.12.2026 — релиз Page2Bit 0.2.0: репозиторий Page2Bit, `main`, старт нумерации с v0.2.0
+
+- GitHub-репозиторий переименован `vkust/PdfToAll` → **`vkust/Page2Bit`**; `origin` обновлён на
+  `https://github.com/vkust/Page2Bit.git`. Ссылки на репозиторий в README/packaging/docs обновлены
+  (старые URL работают через редирект GitHub).
+- Ветка `feat/rust-port` (`dd1f4df`, включает фикс Ctrl+C `d8c2d60`) влита fast-forward в `main`;
+  `main` и `feat/rust-port` указывают на один коммит.
+- Версия поднята до **0.2.0** (`src/pdftoall/__init__.py`, `Cargo.toml`/`Cargo.lock` через
+  `packaging/version.py --write`, CI-smoke `build-linux.sh 0.2.0`, README/примеры сборки, тест
+  `cli_dispatch` сверяет `--version` с `CARGO_PKG_VERSION`). Релизы Page2Bit начинаются с тега `v0.2.0`.
+- Релизный workflow `.github/workflows/release.yml` по тегу `v0.2.0` собирает `Page2Bit_0.2.0_x64-setup.exe`,
+  `Page2Bit-0.2.0-windows-x64.zip`, Linux `.deb/.rpm/.tar.gz`, Windows CLI zip и `SHA256SUMS.txt`.
 
 ## 29.12.2026 — случайные PDF из интернета: UniDoc 0.2.8 и PdfToAll 0.1.43
 
@@ -1027,7 +1040,7 @@ Python CLI/API (`src/pdftoall`, локальный HTTP-сервис FastAPI) + 
 Старая Tauri/WebView2-оболочка `desktop/` удалена 31.12.2026 (см. раздел выше). Лицензия MIT, третьи
 стороны — см. `docs/licensing.md`.
 
-Репозиторий: https://github.com/vkust/PdfToAll (публичный). Ветка `main`, релизы по тегам `v*`.
+Репозиторий: https://github.com/vkust/Page2Bit (публичный). Ветка `main`, релизы по тегам `v*`.
 Текущая версия `0.1.43` (UniDoc 0.2.8); релиз v0.1.36 опубликован с `.deb` (63 705 614 Б), `.rpm` (63 803 469 Б),
 `.tar.gz` (62 504 706 Б), windows `.zip` (47 249 212 Б), `PdfToAll_0.1.36_x64-setup.exe` (48 930 906 Б),
 `PdfToAll_0.1.36_x64_en-US.msi` (50 163 712 Б), `SHA256SUMS.txt` (579 Б) и
@@ -1456,7 +1469,7 @@ PDF ──▶ движок ──▶ Document (model.py) ──▶ рендер�
   `test_flow_mode_merges_ocr_lines_into_editable_paragraphs_and_table_cells`; всего 127 passed,
   1 skipped, `ruff`/`node --check` чистые.
 - **v0.1.22 релиз и engine pack 1.0.2 (проверено 19.12.2026):** release workflow GitHub Actions зелёный
-  (`https://github.com/vkust/PdfToAll/actions/runs/50485206663`), ассеты v0.1.22 опубликованы (`.deb`
+  (`https://github.com/vkust/Page2Bit/actions/runs/50485206663`), ассеты v0.1.22 опубликованы (`.deb`
   63 381 508 Б, `.rpm` 63 474 652 Б, `.tar.gz` 62 185 263 Б, windows zip 46 922 106 Б, NSIS 48 584 247 Б,
   MSI 49 815 552 Б). **Ошибка релиза:** локальная загрузка pack 1.0.2 (1 259 748 639 Б, SHA-256 `a81ba498…`,
   собран локально из dev venv) с этой машины через VPN шла ~0,2–0,4 МБ/с; `gh release upload` провисел 2,5 ч и

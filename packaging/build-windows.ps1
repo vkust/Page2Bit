@@ -1,8 +1,8 @@
 # Build the native Rust Windows executable and zip it.
 #
-#   pwsh packaging/build-windows.ps1 -Version 0.1.43
-#   pwsh packaging/build-windows.ps1 -Version 0.1.43 -OutputRoot "$env:TEMP\pdftoall-build"
-#   powershell -File packaging/build-windows.ps1 -Version 0.1.43 -Triple x86_64-pc-windows-gnu
+#   pwsh packaging/build-windows.ps1 -Version 0.2.0
+#   pwsh packaging/build-windows.ps1 -Version 0.2.0 -OutputRoot "$env:TEMP\pdftoall-build"
+#   powershell -File packaging/build-windows.ps1 -Version 0.2.0 -Triple x86_64-pc-windows-gnu
 #
 # Requires Rust (cargo/rustc) and Python 3 (for the license text collector).
 param(
