@@ -10533,7 +10533,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn queued_convert_requests_reserve_distinct_target_paths() {
+        // UniDoc packs are Windows-only, so unidoc_status() reports unsupported
+        // on other platforms and queuing an external conversion takes the
+        // install-prompt branch instead.
         let _guard = APP_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
