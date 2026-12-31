@@ -529,6 +529,13 @@ struct KeyPresses {
     shift: bool,
 }
 
+fn copy_requested(keys_copy: bool, events: &[egui::Event]) -> bool {
+    keys_copy
+        || events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Copy))
+}
+
 impl Page2BitApp {
     pub fn new(cc: &CreationContext<'_>, session: AppSession) -> Self {
         cc.egui_ctx.set_theme(ThemePreference::System);
@@ -4144,13 +4151,15 @@ impl Page2BitApp {
     }
 
     fn handle_hotkeys(&mut self, ctx: &Context) {
+        // egui-winit turns Ctrl+C into `Event::Copy` and does not emit a
+        // `Key::C` press for it, so handle both forms here.
         if self.any_modal_open() || ctx.egui_wants_keyboard_input() {
             return;
         }
-        let keys = ctx.input(|i| {
+        let (keys, copy_event) = ctx.input(|i| {
             let command = i.modifiers.command;
             let plain = !command && !i.modifiers.alt;
-            KeyPresses {
+            let keys = KeyPresses {
                 open: command && i.key_pressed(Key::O),
                 close: command && i.key_pressed(Key::W),
                 next_tab: command && i.key_pressed(Key::Tab) && !i.modifiers.shift,
@@ -4173,7 +4182,8 @@ impl Page2BitApp {
                 copy: command && i.key_pressed(Key::C),
                 enter: plain && i.key_pressed(Key::Enter),
                 shift: i.modifiers.shift,
-            }
+            };
+            (keys, copy_requested(false, &i.events))
         });
         if keys.open {
             self.open_dialog();
@@ -4234,7 +4244,7 @@ impl Page2BitApp {
         if keys.find {
             self.open_search_active(ctx);
         }
-        if keys.copy {
+        if keys.copy || copy_event {
             self.copy_selection_to_clipboard();
         }
         if keys.enter
@@ -7065,6 +7075,24 @@ mod tests {
     /// PDFium is process-wide; app tests that touch it must not run two workers
     /// concurrently.
     static APP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn copy_shortcut_accepts_egui_copy_event_and_key() {
+        // egui-winit converts Ctrl+C into Event::Copy and withholds Key::C.
+        assert!(copy_requested(false, &[egui::Event::Copy]));
+        assert!(copy_requested(true, &[]));
+        assert!(!copy_requested(false, &[]));
+        assert!(!copy_requested(
+            false,
+            &[egui::Event::Key {
+                key: Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }]
+        ));
+    }
 
     fn frame_output(
         app: &mut Page2BitApp,
