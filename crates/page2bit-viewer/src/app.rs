@@ -10514,6 +10514,7 @@ mod tests {
         assert!(app.error_dialog.is_none());
     }
 
+    #[cfg(windows)]
     fn write_fake_installed_unidoc(dir: &Path) {
         std::fs::create_dir_all(dir.join("models")).unwrap();
         for name in [
